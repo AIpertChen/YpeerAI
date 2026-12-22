@@ -1,0 +1,7 @@
+# Replace with your DuckDNS subdomain. Caddy obtains a free Let's Encrypt
+# certificate automatically once DNS points at the VM and 80/443 are open.
+your-name.duckdns.org {
+	root * /srv
+	file_server
+	encode gzip zstd
+}

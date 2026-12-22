@@ -1,0 +1,53 @@
+# Personal stack for Oracle Always Free A1 (2 OCPU / 12 GB, Ubuntu 24.04 ARM64)
+# Services: WireGuard private VPN (wg-easy) + personal static site (Caddy, auto HTTPS)
+# Before first run: prefer ./scripts/deploy.sh (does steps 1-4 below with backup
+# and validation; see scripts/deploy.sh). Manual fallback:
+#   1) Create a free DuckDNS subdomain (e.g. your-name.duckdns.org) pointing to the VM public IP.
+#   2) Replace WG_HOST and the domain in Caddyfile with that subdomain.
+#   3) Generate the wg-easy admin password hash:
+#        docker run --rm ghcr.io/wg-easy/wg-easy wgpw 'your-password'
+#      Put the result in PASSWORD_HASH below (escape $ as $$ in compose env).
+#   4) Open ports in OCI Security List AND host iptables: UDP 51820, TCP 80, TCP 443.
+#      Do NOT open 51821 publicly; the admin UI binds to localhost only (use SSH tunnel).
+
+services:
+  wg-easy:
+    image: ghcr.io/wg-easy/wg-easy:14
+    container_name: wg-easy
+    restart: unless-stopped
+    environment:
+      - WG_HOST=your-name.duckdns.org        # <-- your DuckDNS subdomain
+      - PASSWORD_HASH=REPLACE_WITH_HASH    # <-- from wgpw step above, $$-escaped
+      - WG_PORT=51820
+      - WG_DEFAULT_DNS=1.1.1.1
+      - WG_ALLOWED_IPS=0.0.0.0/0, ::/0
+      - WG_PERSISTENT_KEEPALIVE=25
+    volumes:
+      - ./wg-data:/etc/wireguard
+    ports:
+      - "51820:51820/udp"
+      - "127.0.0.1:51821:51821/tcp"
+    cap_add:
+      - NET_ADMIN
+      - SYS_MODULE
+    sysctls:
+      - net.ipv4.ip_forward=1
+      - net.ipv4.conf.all.src_valid_mark=1
+
+  caddy:
+    image: caddy:2
+    container_name: caddy
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"   # HTTP/3
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./site:/srv:ro
+      - caddy-data:/data
+      - caddy-config:/config
+
+volumes:
+  caddy-data:
+  caddy-config:

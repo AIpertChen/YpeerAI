@@ -1,0 +1,81 @@
+{
+    "dns": {
+        "servers": [
+            {
+                "detour": "direct",
+                "server": "1.1.1.1",
+                "tag": "dns-direct",
+                "type": "tls"
+            }
+        ],
+        "strategy": "ipv4_only"
+    },
+    "inbounds": [
+        {
+            "listen": "0.0.0.0",
+            "listen_port": 7893,
+            "tag": "tproxy-in",
+            "type": "tproxy"
+        }
+    ],
+    "log": {
+        "level": "info",
+        "timestamp": true
+    },
+    "outbounds": [
+        {
+            "routing_mark": 255,
+            "server": "127.0.0.1",
+            "server_port": 1080,
+            "tag": "warp",
+            "type": "socks"
+        },
+        {
+            "routing_mark": 255,
+            "tag": "direct",
+            "type": "direct"
+        }
+    ],
+    "route": {
+        "auto_detect_interface": true,
+        "final": "direct",
+        "rules": [
+            {
+                "action": "sniff"
+            },
+            {
+                "action": "hijack-dns",
+                "protocol": "dns"
+            },
+            {
+                "domain_suffix": [
+                    "claude.ai",
+                    "claude.com",
+                    "anthropic.com",
+                    "claudeusercontent.com",
+                    "chatgpt.com",
+                    "openai.com",
+                    "oaistatic.com",
+                    "oaiusercontent.com",
+                    "challenges.cloudflare.com",
+                    "workos.com",
+                    "workoscdn.com",
+                    "stripe.com"
+                ],
+                "outbound": "warp"
+            },
+            {
+                "domain_suffix": [
+                    "statsig.com",
+                    "statsigapi.net",
+                    "oaistatsig.com",
+                    "sentry.io",
+                    "intercom.io",
+                    "intercomcdn.com",
+                    "datadoghq.com"
+                ],
+                "outbound": "warp"
+            }
+        ]
+    }
+}

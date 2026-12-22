@@ -1,0 +1,11 @@
+# sing-box TPROXY table. enable.sh substitutes __BRIDGE_IFACE__ with the
+# Docker bridge interface that carries wg-easy client traffic (detected
+# on-box), then loads this file. Mark 255 = sing-box's own egress, bypassed
+# here to prevent routing loops.
+table inet singbox {
+	chain prerouting {
+		type filter hook prerouting priority mangle; policy accept;
+		meta mark 255 return
+		iifname "__BRIDGE_IFACE__" meta l4proto { tcp, udp } tproxy to :7893 meta mark set 255
+	}
+}

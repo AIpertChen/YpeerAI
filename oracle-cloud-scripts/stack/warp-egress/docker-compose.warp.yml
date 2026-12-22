@@ -1,0 +1,27 @@
+# WARP egress overlay — start ONLY when Oracle direct IP fails the AI test
+# (see README.md in this folder). Usage from the stack directory:
+#   docker compose -f docker-compose.yml -f warp-egress/docker-compose.warp.yml up -d warp-wireproxy
+#
+# warp-wireproxy runs WARP in userspace (no TUN, no NET_ADMIN), exposing
+# SOCKS5 on 127.0.0.1:1080 and HTTP proxy on 127.0.0.1:8080 for sing-box.
+# ARM64 image verified 2026-12-14 (earcandy/warp-wireproxy, Docker Hub).
+# Registration state persists in the warp-state volume; do not delete it,
+# re-registering repeatedly from a datacenter IP can hit rate limits.
+
+services:
+  warp-wireproxy:
+    image: earcandy/warp-wireproxy:latest
+    container_name: warp-wireproxy
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:1080:1080"
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - warp-state:/var/lib/warp-wireproxy
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  warp-state:

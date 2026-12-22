@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Your Name</title>
+<meta name="description" content="Personal homepage">
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #eef1f6; --card: #ffffff; --ink: #171b23; --muted: #5b6472;
+    --line: #e3e7ee; --chip: #fbfcfd; --chip-line: #d5dae2; --accent: #2563eb;
+    --glow1: #dbe7ff; --glow2: #ffe9d6;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0c0e13; --card: #161a22; --ink: #e9ecf2; --muted: #9aa3b2;
+      --line: #262c39; --chip: #1e232e; --chip-line: #2e3543; --accent: #5b8cff;
+      --glow1: #16233f; --glow2: #2a1e12;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 1rem;
+    font-family: system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+    background:
+      radial-gradient(560px 380px at 18% 8%, var(--glow1), transparent 65%),
+      radial-gradient(520px 360px at 85% 92%, var(--glow2), transparent 65%),
+      var(--bg);
+    color: var(--ink);
+  }
+  .card {
+    max-width: 560px; width: 100%; padding: 2.6rem 2rem 2.2rem;
+    background: var(--card); border: 1px solid var(--line); border-radius: 20px;
+    text-align: center; box-shadow: 0 18px 50px rgba(20,30,60,.10);
+  }
+  .avatar {
+    width: 76px; height: 76px; margin: 0 auto 1.05rem; border-radius: 50%;
+    display: grid; place-items: center; font-size: 1.7rem; font-weight: 700; color: #fff;
+    background: linear-gradient(135deg, #2563eb, #7c5cff 55%, #f59e0b);
+    box-shadow: 0 10px 26px rgba(80,100,220,.35);
+  }
+  h1 { margin: 0 0 .45rem; font-size: 1.85rem; letter-spacing: .05em; }
+  .tagline { margin: 0 auto 1.5rem; color: var(--muted); line-height: 1.65; max-width: 26em; }
+  .links { display: flex; flex-wrap: wrap; gap: .6rem; justify-content: center; }
+  a.btn {
+    padding: .55rem 1.15rem; border: 1px solid var(--chip-line); border-radius: 999px;
+    background: var(--chip); color: var(--ink); text-decoration: none; font-size: .95rem;
+  }
+  a.btn:hover { border-color: var(--accent); color: var(--accent); }
+  .meta { margin-top: 1.5rem; font-size: .82rem; color: var(--muted); }
+  .meta .dot { margin: 0 .45em; opacity: .6; }
+</style>
+</head>
+<body>
+<main class="card">
+  <div class="avatar">C</div>
+  <h1>Your Name</h1>
+  <!-- 定稿时替换为选定的一句话介绍（A/B/C 或自拟） -->
+  <p class="tagline">Hello, this is my personal homepage.</p>
+  <div class="links">
+    <a class="btn" href="mailto:you@example.com">邮箱</a>
+    <!-- 有真实链接时取消注释并填地址；没有就保持注释，不上线死链接
+    <a class="btn" href="https://github.com/">GitHub</a>
+    <a class="btn" href="#">博客</a>
+    -->
+  </div>
+  <p class="meta">自建小站<span class="dot">·</span>Oracle Cloud Always Free<span class="dot">·</span>Phoenix</p>
+</main>
+</body>
+</html>
