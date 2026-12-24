@@ -1,8 +1,8 @@
 # aws-vpn-scripts
 
 Personal VPN on a single AWS EC2 instance (t4g.micro, Ubuntu 24.04 ARM,
-Singapore region), paid from the AWS Free Tier credits described below.
-Measured from Wuhan, China: ~58 ms ping, ~60 ms client latency.
+single region), paid from the AWS Free Tier credits described below.
+Measured locally: ~58 ms ping, ~60 ms client latency.
 
 ## Scripts
 
@@ -11,7 +11,7 @@ Measured from Wuhan, China: ~58 ms ping, ~60 ms client latency.
   2 GiB swap, persisted params, and `~/vless/show-link.sh` to
   regenerate the client import link after binding an Elastic IP.
   Handles all three `xray x25519` output formats.
-  Usage: `NODE_NAME=aws-sg bash vless-deploy.sh`
+  Usage: `NODE_NAME=my-node bash vless-deploy.sh`
 - `enable-warp-xray.sh` / `disable-warp-xray.sh` — optional split
   egress: route AI-service domains through Cloudflare WARP, keep
   everything else on direct egress. Enable only if the instance IP
@@ -28,7 +28,7 @@ Measured from Wuhan, China: ~58 ms ping, ~60 ms client latency.
   VPN tunnel.
 - Monthly cost ≈ $13.31 = instance $7.74 + public IPv4 $3.65 +
   20 GiB gp3 $1.92. Egress: first 100 GB/month free account-wide,
-  then ≈ $0.12/GB (Singapore). Prefer 720p for YouTube.
+  then ≈ $0.12/GB. Prefer 720p for YouTube.
 - Clients: Streisand / Shadowrocket on iPhone (split routing:
   `geosite:cn` → direct, `geoip:cn` → direct, fallback → proxy),
   v2rayN on Windows (assign Xray core to VLESS, judge by

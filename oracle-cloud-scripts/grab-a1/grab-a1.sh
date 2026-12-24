@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Oracle A1 容量守候脚本（Phoenix / Always Free）
+# Oracle A1 容量守候脚本（Always Free）
 # 只做一件事：在家区轮换可用域，低频重试创建 VM.Standard.A1.Flex，
 # 成功即停；非容量错误立即停，不无限刷。
 # 前提：~/.oci/config 已配好（账号开通后由 Muse 陪你生成 API 密钥再填）。
@@ -8,8 +8,8 @@ set -u
 # ---- 必填（账号开通后填，见 README）----
 TENANCY_OCID="${TENANCY_OCID:-}"        # 租户 OCID，同时作根区间
 SUBNET_OCID="${SUBNET_OCID:-}"          # 公共子网 OCID
-IMAGE_OCID="${IMAGE_OCID:-}"            # Ubuntu 24.04 ARM64 镜像 OCID（Phoenix）
-SSH_PUBKEY_FILE="${SSH_PUBKEY_FILE:-$HOME/.ssh/oracle_phoenix_ed25519.pub}"
+IMAGE_OCID="${IMAGE_OCID:-}"            # Ubuntu 24.04 ARM64 镜像 OCID（与目标区域匹配）
+SSH_PUBKEY_FILE="${SSH_PUBKEY_FILE:-$HOME/.ssh/oracle_ed25519.pub}"
 
 # ---- 可调（默认值已按免费护栏定好）----
 DISPLAY_NAME="${DISPLAY_NAME:-phx-a1}"

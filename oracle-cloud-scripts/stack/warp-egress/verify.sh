@@ -2,7 +2,7 @@
 # Verify WARP split egress. Run on the VM after enable.sh.
 set -uo pipefail
 
-echo "== WARP SOCKS egress (expect warp=on, loc=US) =="
+echo "== WARP SOCKS egress (expect warp=on) =="
 curl -s -x socks5h://127.0.0.1:1080 https://www.cloudflare.com/cdn-cgi/trace | grep -E '^(ip|loc|warp|colo)=' || echo "SOCKS check FAILED"
 
 echo

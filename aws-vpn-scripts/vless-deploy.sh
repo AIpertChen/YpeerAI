@@ -5,11 +5,11 @@
 # v2（2026-12-17）：修复新版 Xray x25519 输出格式解析；加 swap；参数持久化，
 # 绑弹性 IP 后可用 ~/vless/show-link.sh 按当前 IP 重新生成导入链接。
 # v3（2026-12-18 迁移版）：内置 BBR+fq 持久化（治长途高延迟线路吞吐，YouTube 类流量受益）；
-# 节点名可用 NODE_NAME 指定（新加坡 aws-sg / 东京 aws-tokyo），默认 aws-vless。
-# 用法示例：NODE_NAME=aws-sg bash aws-vless-deploy-v3.sh
-# v3.1（2026-12-18 上午）：默认 SNI/DEST 改为 www.microsoft.com。悉尼机实测：公司网络下
+# 节点名可用 NODE_NAME 指定，默认 aws-vless。
+# 用法示例：NODE_NAME=my-node bash aws-vless-deploy-v3.sh
+# v3.1（2026-12-18 上午）：默认 SNI/DEST 改为 www.microsoft.com。早期实例实测：公司网络下
 # gateway.icloud.com 的连接未到达服务器（手机同节点正常、电脑真连接 -1），微软域名在
-# 企业网络中被拦概率低得多。新加坡建机沿用此默认，避免把同一问题带过去。
+# 企业网络中被拦概率低得多。后续建机沿用此默认，避免把同一问题带过去。
 # 注意：本脚本在已有 params.env 的机器上重跑会复用旧参数（含旧 SNI）；在现机改 SNI
 # 须同步改 params.env 与 config.json 的 dest/serverNames 并重启容器，不要只改本文件默认值。
 set -euo pipefail

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Xray 版 WARP 分流启用（AWS 悉尼 VLESS 专用）
+# Xray 版 WARP 分流启用（AWS VLESS 专用）
 # 适用：VLESS 已跑通、Muse 能聊，但 Claude/ChatGPT 被 AWS 数据中心 IP 拦时。
 # 原理：起 warp-wireproxy（用户态 WARP，SOCKS5 127.0.0.1:1080），
-#       Xray 按域名把 AI 域名走 WARP 出口（悉尼预期 loc=AU），其余直出。
+#       Xray 按域名把 AI 域名走 WARP 出口，其余直出。
 # 用法：bash enable-warp-xray.sh   （在 ~/vless 部署过的同一台机器上）
 # 停用：bash disable-warp-xray.sh
 set -euo pipefail
@@ -49,7 +49,7 @@ if [ "$ok" != "1" ]; then
 fi
 echo "WARP 出口验证："
 grep -E '^(ip|loc|warp)=' /tmp/warp-trace.txt || true
-echo "（悉尼预期 loc=AU；澳大利亚在 Claude/ChatGPT 支持名单内。loc 若为其他支持地区也可继续实测。）"
+echo "（确认 loc 为 Claude/ChatGPT 支持地区后可继续实测。）"
 
 echo "== 生成带分流的 Xray 配置 =="
 python3 - <<'PY'

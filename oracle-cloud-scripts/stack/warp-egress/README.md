@@ -2,11 +2,11 @@
 
 部署顺序（重要）：**先直出实测，再决定要不要启用本目录。**
 
-1. 机器开通、wg-easy 跑通后，先用 Oracle Phoenix 的公网 IP 直出，
+1. 机器开通、wg-easy 跑通后，先用 Oracle 实例的公网 IP 直出，
    在手机/电脑上打开 claude.ai 和 chatgpt.com 登录测试。
    数据中心 IP 不是必然被拒：公开实测（Exitdial 2026-12，Oracle 法兰克福
    单次运行）对 ChatGPT 是 ok/challenge 两种结果都出现过，API 基本可用。
-   你的 Phoenix 具体 IP 只能实测。
+   你的实例具体 IP 只能实测。
 2. 若网页端出现人机验证循环 / 登录被拒，再启用 WARP 分流（本目录）。
    WARP 是“第二张彩票”：社区普遍用它绕数据中心 IP 拒绝，但也有
    2026-03 Cloudflare 社区报告 WARP 美国出口被 AI 站点拒绝的反例。
@@ -77,7 +77,7 @@ sudo warp-egress/disable.sh
 - wg-easy 的 bridge 网卡名（enable.sh 自动检测 br-<netid>，失败回退 docker0，
   请看脚本输出的 Using bridge interface 一行）
 - sing-box 已装版本的配置语法（enable.sh 先跑 sing-box check，报错就停）
-- WARP 从 Phoenix 出口的地区与信誉（verify.sh 看 loc=US 与 warp=on，
+- WARP 出口的地区与信誉（verify.sh 看 loc 与 warp=on，
   再从客户端实测登录）
 
 ## 地区与延迟预期
@@ -85,7 +85,7 @@ sudo warp-egress/disable.sh
 - 美国出口在 OpenAI 与 Anthropic 官方支持名单内；中国大陆/香港/澳门不在。
   两家官方文本指向的封号风险是“不支持地区使用/支付地区不符”，
   数据中心 IP 的典型后果是验证码/登录循环（可用性问题）。
-- Phoenix→武汉无可靠公开实测；综合社区数据预期 RTT 约 180–250ms，
+- 远距离区域无可靠公开实测；综合社区数据预期 RTT 约 180–250ms，
   晚高峰可能更高。聊天类应用可接受（首字多约 0.2–0.4 秒），
   Voice 实时语音偏高。开通后在晚高峰与非高峰各测一轮 ping/mtr。
 

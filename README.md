@@ -20,17 +20,27 @@ Scripts for an Oracle Cloud **Always Free** ARM instance
 
 ### [aws-vpn-scripts](aws-vpn-scripts/)
 
-Personal VPN on a single AWS EC2 instance (t4g.micro, Singapore),
+Personal VPN on a single AWS EC2 instance (t4g.micro),
 running on Free Tier credits:
 
 - `vless-deploy.sh` — Xray VLESS + REALITY one-shot deploy
-  (TCP 443, BBR, ~58 ms from Wuhan)
+  (TCP 443, BBR, ~58 ms measured locally)
 - `enable-warp-xray.sh` / `disable-warp-xray.sh` — optional
   Cloudflare WARP split egress for AI-service domains
 - `wireguard-deploy.sh` — WireGuard fallback deploy
 - README documents how the **$200 Free Tier credits** were earned
   ($100 signup + 5 onboarding activities × $20) and the guardrails
   after upgrading to the Paid plan
+
+### [cloudflare-backup-vpn](cloudflare-backup-vpn/)
+
+Zero-cost third-line backup proxy: free DNSHE subdomain delegated
+to Cloudflare + Pages deployment of the open-source edgetunnel
+project, with a preferred-IP subscription (193 ms measured vs
+318 ms on the default route). README is the full deploy runbook,
+including the pitfalls hit on the way (uppercase `ADMIN`
+variable, placeholder-vs-value fields, manual subscription
+updates) and honest limits vs the self-hosted primary line.
 
 ## Conventions
 
