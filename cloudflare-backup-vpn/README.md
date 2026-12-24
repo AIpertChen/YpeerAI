@@ -92,6 +92,13 @@ SNI/Host stays your domain:
    **193 ms**. Preferred IPs decay; refresh the subscription
    every week or two.
 
+Preferred nodes are usually labelled by landing country
+(SG / JP / KR and similar). The label is where that edge IP
+lands when reached from mainland networks, not a guarantee of
+the final exit — verify the exit IP after connecting. In this
+deploy the fastest preferred node exited in Singapore through
+the ProxyIP relay.
+
 ## Pitfalls hit during this deploy
 
 - **Variable name case**: `admin` ≠ `ADMIN`. The panel still
@@ -136,4 +143,4 @@ SNI/Host stays your domain:
 |---|---|---|---|
 | Self-hosted VLESS+REALITY (primary) | 60 ms | Dedicated IP | 89 |
 | Cloudflare default route | 318 ms | Shared ProxyIP relay | — |
-| Cloudflare preferred IP (best of 10) | 193 ms | Shared ProxyIP relay | 76 |
+| Cloudflare preferred IP (best of 10) | 193 ms | Singapore ProxyIP relay | 76 |
