@@ -77,8 +77,8 @@ pub fn edgetunnel_block(entries: &[ExportEntry]) -> String {
         .join("\n")
 }
 
-/// Parameters for node-link formats. The UUID is supplied per export and
-/// is never persisted by the app (settings store domain/path only).
+/// Parameters for node-link formats. The UUID comes from the local
+/// SQLite settings (persisted locally, clearable; never uploaded).
 #[derive(Debug, Clone, Default)]
 pub struct ExportParams {
     pub domain: String,
@@ -144,7 +144,9 @@ fn validate_node_params(params: &ExportParams) -> Result<(String, String, String
         return Err("请填写你的域名（SNI/Host）".to_string());
     }
     if uuid.is_empty() {
-        return Err("请填写 UUID（只在本机生成，不保存）".to_string());
+        return Err(
+            "请填写 UUID（填入后存本机数据库，重启自动回填；不上传、不进仓库）".to_string(),
+        );
     }
     let mut path = params.path.trim().to_string();
     if path.is_empty() {

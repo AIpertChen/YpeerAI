@@ -122,34 +122,141 @@ pub fn entry_score(
     score.clamp(0.0, 100.0)
 }
 
-/// Country preference bonus for exit scoring. SG/JP/KR are preferred for
-/// AI-site access from the author's network; HK is penalized and flagged
-/// in the UI as not recommended for AI login-class targets.
+/// Country preference bonus for exit scoring. SG/JP/KR are preferred;
+/// HK is penalized and flagged as not recommended for AI login-class
+/// targets; CN is heavily penalized — an egress inside CN defeats the
+/// purpose of the route, however fast it looks locally (v0.6.8).
 pub fn country_bonus(country: Option<&str>) -> f64 {
     match country {
         Some("SG") | Some("JP") | Some("KR") => 8.0,
         Some("HK") => -12.0,
+        Some("CN") => -40.0,
         Some(_) => 0.0,
         None => -4.0,
     }
 }
 
-/// Exit score 0..=100 from endpoint latency, target-matrix average,
-/// target success rate and country preference.
+/// Exit suitability score 0..=100 (v0.6.8 model).
+///
+/// The real route is user -> CF entry -> Worker -> ProxyIP -> target.
+/// Local probes measure user -> ProxyIP, which mixes in the user's own
+/// broadband path and says nothing about the Worker -> ProxyIP leg
+/// (field case: local exit leg 1003ms, combined estimate 1053ms, yet
+/// the imported node ran end-to-end at 216ms). Local latency magnitudes
+/// therefore NEVER enter this score: only reachability (probe answered
+/// at all), target-site success rate, egress country and country
+/// preference count. The latency arguments are kept so callers pass the
+/// same data; only their presence is used.
 pub fn exit_score(
     tcp_median_ms: Option<f64>,
     target_median_ms: Option<f64>,
     success_rate: f64,
     country: Option<&str>,
 ) -> f64 {
-    let tcp_part = tcp_median_ms
-        .map(|m| 100.0 * (-m / 200.0).exp())
-        .unwrap_or(0.0);
-    let target_part = target_median_ms
-        .map(|m| 100.0 * (-m / 350.0).exp())
-        .unwrap_or(0.0);
-    let base = 0.30 * tcp_part + 0.45 * target_part + 0.25 * (success_rate * 100.0);
+    let reachable = tcp_median_ms.is_some() || target_median_ms.is_some();
+    let base = success_rate.clamp(0.0, 1.0) * 65.0 + if reachable { 20.0 } else { 0.0 };
     (base + country_bonus(country)).clamp(0.0, 100.0)
+}
+
+/// Coarse region of a Cloudflare colo code, for distance-tier
+/// estimation only. Unknown colos return None (no estimate given).
+fn colo_region(colo: &str) -> Option<&'static str> {
+    Some(match colo {
+        "HKG" | "TPE" | "KHH" | "NRT" | "KIX" | "NGO" | "FUK" | "ICN" | "PVG" | "PEK" | "CAN"
+        | "SZX" => "EA",
+        "SIN" | "KUL" | "BKK" | "SGN" | "HAN" | "MNL" | "CGK" | "DPS" => "SEA",
+        "SYD" | "MEL" | "BNE" | "PER" | "AKL" => "OC",
+        "BOM" | "DEL" | "MAA" | "BLR" | "HYD" | "CCU" => "SA",
+        "DXB" | "DOH" | "RUH" | "KWI" | "MCT" | "BAH" => "ME",
+        "FRA" | "MUC" | "BER" | "AMS" | "CDG" | "LHR" | "MAD" | "BCN" | "MXP" | "FCO" | "ZRH"
+        | "VIE" | "PRG" | "WAW" | "ARN" | "CPH" | "OSL" | "HEL" | "DUB" | "BRU" | "LIS" | "ATH"
+        | "OTP" | "BUD" | "SOF" | "ZAG" => "EU",
+        "LAX" | "SJC" | "SFO" | "SEA" | "PDX" | "DEN" | "PHX" | "LAS" | "SLC" | "DFW" | "IAH"
+        | "AUS" | "ORD" | "MSP" | "DTW" | "ATL" | "MIA" | "IAD" | "EWR" | "JFK" | "BOS" | "YYZ"
+        | "YVR" | "YUL" | "MEX" | "QRO" => "NA",
+        "GRU" | "GIG" | "SCL" | "BOG" | "LIM" | "EZE" => "SAM",
+        "JNB" | "CPT" | "LOS" | "NBO" | "CAI" | "CMN" => "AF",
+        _ => return None,
+    })
+}
+
+/// Country a colo sits in (subset, for the same-country tier).
+fn colo_country(colo: &str) -> Option<&'static str> {
+    Some(match colo {
+        "HKG" => "HK",
+        "TPE" | "KHH" => "TW",
+        "NRT" | "KIX" | "NGO" | "FUK" => "JP",
+        "ICN" => "KR",
+        "SIN" => "SG",
+        "KUL" => "MY",
+        "BKK" => "TH",
+        "SGN" | "HAN" => "VN",
+        "MNL" => "PH",
+        "CGK" | "DPS" => "ID",
+        "SYD" | "MEL" | "BNE" | "PER" => "AU",
+        "AKL" => "NZ",
+        "FRA" | "MUC" | "BER" => "DE",
+        "AMS" => "NL",
+        "CDG" => "FR",
+        "LHR" => "GB",
+        "PVG" | "PEK" | "CAN" | "SZX" => "CN",
+        "YYZ" | "YVR" | "YUL" => "CA",
+        "MEX" | "QRO" => "MX",
+        _ => return None,
+    })
+}
+
+fn country_region(country: &str) -> Option<&'static str> {
+    Some(match country {
+        "HK" | "TW" | "JP" | "KR" | "CN" | "MN" => "EA",
+        "SG" | "MY" | "TH" | "VN" | "PH" | "ID" | "KH" | "LA" | "MM" | "BN" => "SEA",
+        "AU" | "NZ" => "OC",
+        "IN" | "PK" | "BD" | "LK" | "NP" => "SA",
+        "AE" | "QA" | "SA" | "KW" | "OM" | "BH" | "IL" | "TR" => "ME",
+        "DE" | "NL" | "FR" | "GB" | "ES" | "IT" | "CH" | "AT" | "CZ" | "PL" | "SE" | "DK"
+        | "NO" | "FI" | "IE" | "BE" | "PT" | "GR" | "RO" | "HU" | "BG" | "HR" | "UA" => "EU",
+        "US" | "CA" | "MX" => "NA",
+        "BR" | "CL" | "CO" | "PE" | "AR" => "SAM",
+        "ZA" | "NG" | "KE" | "EG" | "MA" => "AF",
+        _ => return None,
+    })
+}
+
+/// Rough Worker -> ProxyIP leg estimate from geography alone:
+/// entry colo region to exit country region, in coarse tiers.
+/// This is a distance estimate, NOT a measurement — the UI labels it
+/// as such. None when either side's region is unknown (no fake number).
+pub fn region_distance_estimate_ms(colo: Option<&str>, exit_country: Option<&str>) -> Option<f64> {
+    let colo = colo.filter(|c| !c.is_empty() && *c != "UNK")?;
+    let country = exit_country?;
+    if colo_country(colo) == Some(country) {
+        return Some(10.0);
+    }
+    let a = colo_region(colo)?;
+    let b = country_region(country)?;
+    if a == b {
+        return Some(match a {
+            "NA" => 50.0,
+            "SAM" | "AF" => 60.0,
+            _ => 35.0,
+        });
+    }
+    let pair = if a < b { (a, b) } else { (b, a) };
+    Some(match pair {
+        ("EA", "SEA") => 60.0,
+        ("OC", "SEA") => 80.0,
+        ("EA", "OC") => 110.0,
+        ("EA", "SA") | ("SA", "SEA") => 80.0,
+        ("EU", "ME") => 70.0,
+        ("EU", "NA") => 90.0,
+        ("EA", "EU") => 170.0,
+        ("EU", "SEA") => 150.0,
+        ("EA", "NA") => 140.0,
+        ("NA", "SEA") => 180.0,
+        ("NA", "SAM") => 110.0,
+        ("AF", "EU") => 90.0,
+        _ => 140.0,
+    })
 }
 
 /// Entry candidate for combination (decoupled from probe types).
@@ -175,6 +282,12 @@ pub struct ExitCand {
     pub exit_ip: Option<String>,
     pub tcp_median_ms: Option<f64>,
     pub target_median_ms: Option<f64>,
+    /// Fraction of target sites reachable through this ProxyIP (0..=1).
+    pub success_rate: f64,
+    /// Stored score, kept for display/diagnostics. Combine recomputes
+    /// suitability from raw facts and never reads this (a stale
+    /// latency-based score must not leak into ranking).
+    #[allow(dead_code)]
     pub score: f64,
 }
 
@@ -195,54 +308,60 @@ pub struct Combination {
     pub bottleneck: String,
 }
 
-/// Combine top entries x top exits into ranked combinations.
+/// Combine top entries x top exits into ranked combinations (v0.6.8).
 ///
-/// Estimate model: the exit target matrix is measured from the user
-/// through the ProxyIP, so it already contains the user->ProxyIP leg
-/// (approximated by the exit TCP median). The combined route replaces
-/// that leg with user->entry, hence:
-///   est = entry_median + max(target_median - exit_tcp, 15% of target_median)
-/// This is an estimate for ranking, labelled as such in the UI; the
-/// acceptance metric remains the measured entry median + p95 gates.
+/// Ranking is driven by the measured entry (median/p95/verified/WS are
+/// already folded into the entry score). The exit contributes only
+/// suitability: reachable, target success rate, egress country
+/// (SG/JP/KR preferred, HK caution, CN heavily penalized). Locally
+/// measured ProxyIP latency is deliberately NOT added: it measures
+/// user -> ProxyIP, not the Worker -> ProxyIP leg of the real route.
+///
+/// `est_total_ms` = measured entry median + a coarse geography tier
+/// for colo region -> exit region (labelled estimate, not measured);
+/// with unknown geography it is the entry median alone. True
+/// end-to-end latency is whatever the imported node measures.
 pub fn combine(entries: &[EntryCand], exits: &[ExitCand], top: usize) -> Vec<Combination> {
     let mut out = Vec::new();
     for e in entries.iter().take(10) {
         for x in exits.iter().take(10) {
-            let Some(target_median) = x.target_median_ms else {
+            // Availability gate only: the ProxyIP must have answered
+            // locally (TCP or a target probe). Its local latency
+            // magnitude is irrelevant to the combined route.
+            if x.tcp_median_ms.is_none() && x.target_median_ms.is_none() {
                 continue;
-            };
-            let exit_leg = (target_median - x.tcp_median_ms.unwrap_or(0.0))
-                .max(target_median * 0.15)
-                .max(5.0);
-            let est = e.median_ms + exit_leg;
+            }
+            // Recompute suitability from raw facts so a stale stored
+            // score (old latency-based model) cannot leak local
+            // latency back into the ranking.
+            let exit_suitability = exit_score(
+                x.tcp_median_ms,
+                x.target_median_ms,
+                x.success_rate,
+                x.country.as_deref(),
+            );
+            let distance = region_distance_estimate_ms(e.colo.as_deref(), x.country.as_deref());
+            let est = e.median_ms + distance.unwrap_or(0.0);
             let latency_part = 100.0 * (-est / 320.0).exp();
-            let score = (0.35 * e.score + 0.35 * x.score + 0.30 * latency_part).clamp(0.0, 100.0);
-            // Honesty gate (v0.6.2): a >500ms estimate is not a normal
-            // Top-1 recommendation, whatever its rank.
-            let warning = if est > 500.0 {
-                format!(
-                    "注意：出口段异常慢（约 {exit_leg:.0}ms），预估总延迟 {est:.0}ms，不建议使用；先换出口国家/ProxyIP 或检查目标站可达性。"
-                )
-            } else {
-                String::new()
+            let score =
+                (0.55 * e.score + 0.30 * exit_suitability + 0.15 * latency_part).clamp(0.0, 100.0);
+            let country_note = match x.country.as_deref() {
+                Some("CN") => "注意：出口落在 CN，对代理无意义，已重罚排名；",
+                Some("HK") => "注意：HK 出口慎用，不建议用于 AI 登录类目标；",
+                _ => "",
             };
-            let bottleneck = if e.median_ms > exit_leg * 1.5 {
-                format!(
-                    "短板在入口段：入口中位数 {:.0}ms 占预估总延迟 {:.0}%，换更近入口收益最大",
+            let bottleneck = match distance {
+                Some(d) => format!(
+                    "{country_note}入口实测中位数 {:.0}ms + 出口地区距离估算约 {:.0}ms（{} 落地 → {} 出口，地区距离估算、非实测；本地出口延迟不计入组合），真端到端以节点实连为准",
                     e.median_ms,
-                    e.median_ms / est * 100.0
-                )
-            } else if exit_leg > e.median_ms * 1.5 {
-                format!(
-                    "短板在出口段：出口到目标约 {:.0}ms 占预估总延迟 {:.0}%，换出口国家/ProxyIP 收益最大",
-                    exit_leg,
-                    exit_leg / est * 100.0
-                )
-            } else {
-                format!(
-                    "两段均衡：入口 {:.0}ms + 出口段 {:.0}ms，无明显短板",
-                    e.median_ms, exit_leg
-                )
+                    d,
+                    e.colo.as_deref().unwrap_or("未知"),
+                    x.country.as_deref().unwrap_or("未知"),
+                ),
+                None => format!(
+                    "{country_note}入口实测中位数 {:.0}ms；出口地区未知、无距离估算（本地出口延迟不计入组合），真端到端以节点实连为准",
+                    e.median_ms,
+                ),
             };
             out.push(Combination {
                 entry_ip: e.ip.clone(),
@@ -256,7 +375,7 @@ pub fn combine(entries: &[EntryCand], exits: &[ExitCand], top: usize) -> Vec<Com
                 exit_ip: x.exit_ip.clone(),
                 est_total_ms: est,
                 score,
-                bottleneck: format!("{warning}{bottleneck}"),
+                bottleneck,
             });
         }
     }
@@ -356,6 +475,7 @@ mod tests {
                 exit_ip: None,
                 tcp_median_ms: Some(60.0),
                 target_median_ms: Some(160.0),
+                success_rate: 1.0,
                 score: 85.0,
             },
             ExitCand {
@@ -365,6 +485,7 @@ mod tests {
                 exit_ip: None,
                 tcp_median_ms: Some(180.0),
                 target_median_ms: Some(420.0),
+                success_rate: 0.75,
                 score: 50.0,
             },
             ExitCand {
@@ -374,6 +495,7 @@ mod tests {
                 exit_ip: None,
                 tcp_median_ms: None,
                 target_median_ms: None,
+                success_rate: 0.0,
                 score: 0.0,
             },
         ];
@@ -381,40 +503,106 @@ mod tests {
         assert_eq!(combos.len(), 4);
         assert_eq!(combos[0].entry_ip, "192.0.2.1");
         assert_eq!(combos[0].exit_country.as_deref(), Some("SG"));
-        // est = 40 + (160-60) = 140
-        assert!((combos[0].est_total_ms - 140.0).abs() < 0.01);
-        assert!(combos[0].bottleneck.contains("出口段") || combos[0].bottleneck.contains("均衡"));
+        // est = entry 40 + NRT(EA) -> SG(SEA) distance tier 60 = 100.
+        // Local exit latency (tcp 60 / target 160) must NOT be added.
+        assert!((combos[0].est_total_ms - 100.0).abs() < 0.01);
+        assert!(combos[0].bottleneck.contains("地区距离估算"));
+        assert!(combos[0].bottleneck.contains("本地出口延迟不计入"));
         assert!(combine(&[], &exits, 5).is_empty());
     }
 
     #[test]
-    fn combine_warns_when_estimate_over_500ms() {
-        // Field case: entry 50ms + SG exit leg 1286ms = 1336ms must be
-        // labelled abnormal, not packaged as a normal Top-1.
+    fn local_exit_latency_does_not_change_combine() {
+        // Field case v0.6.8: local exit leg measured 1003ms and the old
+        // model estimated 1053ms total, while the node ran at 216ms
+        // end-to-end. Local latency must not move estimate or ranking.
         let entries = vec![EntryCand {
             ip: "192.0.2.1".into(),
             port: 443,
-            colo: None,
-            colo_note: Some("重置".into()),
+            colo: Some("HKG".into()),
+            colo_note: None,
             median_ms: 50.0,
-            p95_ms: Some(90.0),
-            score: 70.0,
+            p95_ms: Some(53.0),
+            score: 80.0,
         }];
-        let exits = vec![ExitCand {
+        let mk_exit = |tcp: f64, target: f64| ExitCand {
             host: "proxyip.sg.example".into(),
             port: 443,
             country: Some("SG".into()),
             exit_ip: None,
-            tcp_median_ms: Some(50.0),
-            target_median_ms: Some(1336.0),
-            score: 20.0,
+            tcp_median_ms: Some(tcp),
+            target_median_ms: Some(target),
+            success_rate: 1.0,
+            // Even a stale latency-based stored score must not leak in.
+            score: 5.0,
+        };
+        let fast_local = combine(&entries, &[mk_exit(30.0, 80.0)], 5);
+        let slow_local = combine(&entries, &[mk_exit(1003.0, 1400.0)], 5);
+        assert_eq!(fast_local.len(), 1);
+        assert_eq!(slow_local.len(), 1);
+        // HKG(EA) -> SG(SEA) tier 60: est = 50 + 60 either way.
+        assert!((fast_local[0].est_total_ms - 110.0).abs() < 0.01);
+        assert!((slow_local[0].est_total_ms - fast_local[0].est_total_ms).abs() < 0.01);
+        assert!((slow_local[0].score - fast_local[0].score).abs() < 0.01);
+        assert!(!slow_local[0].bottleneck.contains("异常慢"));
+        // Exit score itself is latency-magnitude blind too.
+        assert!(
+            (exit_score(Some(30.0), Some(80.0), 1.0, Some("SG"))
+                - exit_score(Some(1003.0), Some(1400.0), 1.0, Some("SG")))
+            .abs()
+                < 0.01
+        );
+    }
+
+    #[test]
+    fn cn_exit_ranks_last_despite_fast_local_latency() {
+        let entries = vec![EntryCand {
+            ip: "192.0.2.1".into(),
+            port: 443,
+            colo: Some("HKG".into()),
+            colo_note: None,
+            median_ms: 50.0,
+            p95_ms: Some(53.0),
+            score: 80.0,
         }];
+        let exits = vec![
+            ExitCand {
+                host: "proxyip.cn.example".into(),
+                port: 443,
+                country: Some("CN".into()),
+                exit_ip: None,
+                tcp_median_ms: Some(10.0),
+                target_median_ms: Some(40.0),
+                success_rate: 1.0,
+                score: 99.0,
+            },
+            ExitCand {
+                host: "proxyip.sg.example".into(),
+                port: 443,
+                country: Some("SG".into()),
+                exit_ip: None,
+                tcp_median_ms: Some(900.0),
+                target_median_ms: Some(1200.0),
+                success_rate: 1.0,
+                score: 10.0,
+            },
+            ExitCand {
+                host: "proxyip.hk.example".into(),
+                port: 443,
+                country: Some("HK".into()),
+                exit_ip: None,
+                tcp_median_ms: Some(20.0),
+                target_median_ms: Some(60.0),
+                success_rate: 1.0,
+                score: 90.0,
+            },
+        ];
         let combos = combine(&entries, &exits, 5);
-        assert_eq!(combos.len(), 1);
-        assert!((combos[0].est_total_ms - 1336.0).abs() < 0.01);
-        assert!(combos[0].bottleneck.contains("出口段异常慢"));
-        assert!(combos[0].bottleneck.contains("不建议使用"));
-        assert_eq!(combos[0].colo_note.as_deref(), Some("重置"));
+        assert_eq!(combos.len(), 3);
+        assert_eq!(combos[0].exit_country.as_deref(), Some("SG"));
+        assert_eq!(combos[2].exit_country.as_deref(), Some("CN"));
+        assert!(combos[2].bottleneck.contains("出口落在 CN"));
+        assert!(combos[1].bottleneck.contains("HK 出口慎用"));
     }
 
     #[test]

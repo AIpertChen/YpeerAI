@@ -4,7 +4,7 @@
 //! Mechanism (verified from edgetunnel docs, 2026-12-26): a ProxyIP is a
 //! reverse-proxy endpoint that forwards TLS connections by SNI to
 //! Cloudflare-hosted sites. Connecting to the ProxyIP with
-//! SNI = target host therefore measures the path
+//! SNI = target host therefore probes the path
 //! user -> ProxyIP -> target, and connecting with
 //! SNI = www.cloudflare.com to `/cdn-cgi/trace` reveals the egress IP /
 //! country (`ip=` / `loc=` fields) as seen by Cloudflare. Targets that
@@ -97,11 +97,11 @@ impl ExitMeasurement {
             .or(self.country_hint.as_deref())
     }
 
-    /// Exit-leg latency: median of the per-target medians (each target
-    /// median is over 3 connection+TLS attempts, failures excluded).
-    /// Median-of-medians, not the mean: one slow target must not drag
-    /// the whole exit leg (v0.6.2; the old mean + HTTP-TTFB timing
-    /// reported 1286ms for an SG exit).
+    /// Locally measured target latency: median of the per-target
+    /// medians. Display/diagnostic only since v0.6.8 — this measures
+    /// user -> ProxyIP -> target from the local broadband path, NOT
+    /// the Worker -> ProxyIP leg of the real route, so it never
+    /// enters combination estimates or exit scoring magnitudes.
     pub fn target_median_ms(&self) -> Option<f64> {
         let vals: Vec<f64> = self.targets.iter().filter_map(|t| t.median_ms).collect();
         engine::median(&vals)

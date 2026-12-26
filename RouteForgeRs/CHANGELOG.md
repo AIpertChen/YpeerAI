@@ -1,5 +1,46 @@
 # Changelog
 
+## 0.6.8 — exit model correction (field finding)
+
+- Root cause: the combination estimate added locally measured
+  ProxyIP latency, but the real route is
+  user -> CF entry -> Worker -> ProxyIP -> target. Local probes
+  measure user -> ProxyIP and mix in the user's broadband path;
+  they say nothing about the Worker -> ProxyIP leg. Field case:
+  local exit leg 1003ms, combined estimate 1053ms, yet the
+  imported node ran 216ms end-to-end
+- Combinations now rank primarily by measured entry
+  (median/p95/verified/WS). Exits contribute suitability only:
+  reachable, target-site success rate, egress country
+  (SG/JP/KR preferred, HK caution, CN heavily penalized — a CN
+  egress defeats the route's purpose). Local latency magnitudes
+  never enter exit score or combination ranking, including stale
+  stored scores (recomputed on restore)
+- The displayed estimate is entry median + a coarse geography
+  tier (entry colo region -> exit region), labelled
+  "region-distance estimate, not measured"; unknown geography
+  shows the entry median alone. The old >500ms "exit leg
+  abnormally slow" warning is gone. Restored combinations are
+  re-estimated under the new model; the trend series keeps old
+  points and is labelled as containing the old model
+- Exit page states the scope plainly: local evaluation verifies
+  reachability, target availability and egress country only;
+  true end-to-end latency is whatever the imported node measures
+- Regression tests: changing local exit latency (30ms vs 1003ms)
+  changes neither estimate nor score; a fast-local CN exit ranks
+  behind SG/HK
+- Export UUID now persists in the local SQLite settings and is
+  restored on restart (user request), with a clear button. It
+  stays in the local database only — never uploaded, and the db
+  is gitignored / excluded from repository sync
+- Delivered executable file names now carry the version
+  (`RouteForgeRs-v0.6.8.exe`); old and new builds coexist in one
+  directory and share the same `routeforgers.db`
+- Funnel line now also shows the export-primary count
+  (verified + dual + WS gate), explaining previews that show
+  fewer entries than verified+dual when one entry's WS probe
+  did not pass; export wording aligned to the same gate
+
 ## 0.6.7 — preselected entry export fix (field bug)
 
 - Right-click "export this entry" now exports exactly the

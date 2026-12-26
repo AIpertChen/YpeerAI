@@ -149,6 +149,11 @@ pub struct Settings {
     pub monitor_threshold_pct: usize,
     pub export_max_ms: usize,
     pub export_include_unverified: bool,
+    /// Node UUID for export generation, persisted in the local
+    /// SQLite settings (user request v0.6.8) so it survives restarts.
+    /// Local db only: never uploaded, and the db is gitignored /
+    /// never part of the repository sync.
+    pub export_uuid: String,
 }
 
 impl Settings {
@@ -185,6 +190,7 @@ impl Settings {
             export_max_ms: parse_usize("export_max_ms", 130),
             export_include_unverified: store.get_setting_or("export_include_unverified", "0")
                 == "1",
+            export_uuid: store.get_setting_or("export_uuid", ""),
         }
     }
 
@@ -236,6 +242,7 @@ impl Settings {
                 self.monitor_threshold_pct.to_string(),
             ),
             ("export_max_ms".to_string(), self.export_max_ms.to_string()),
+            ("export_uuid".to_string(), self.export_uuid.clone()),
             (
                 "export_include_unverified".to_string(),
                 if self.export_include_unverified {
@@ -354,8 +361,6 @@ pub struct RouteForgeApp {
     showing_sample: bool,
     scan_meta: String,
     last_summary: Option<ScanSummary>,
-    /// Node UUID for export generation. Deliberately never persisted.
-    export_uuid: String,
     /// Global task progress (top bar, every page).
     task: Option<TaskProgress>,
     job_kind: Option<TaskKind>,
@@ -460,38 +465,44 @@ impl RouteForgeApp {
             }
             None => (Vec::new(), true, String::new()),
         };
-        // Restore most recent exit results, if any.
+        // Restore most recent exit results, if any. Scores are
+        // recomputed under the v0.6.8 suitability model so a stored
+        // latency-based score cannot leak local latency into ranking.
         let exit_rows: Vec<ExitMeasurement> = store
             .latest_exit_results(200)
             .unwrap_or_default()
             .into_iter()
-            .map(|r| ExitMeasurement {
-                host: r.host,
-                port: r.port,
-                label: r.label,
-                country_hint: r.country.clone(),
-                tcp_median_ms: r.tcp_median_ms,
-                tcp_p95_ms: r.tcp_p95_ms,
-                targets: r
-                    .targets
-                    .into_iter()
-                    .map(|(host, median_ms, p95_ms, ok, attempts, error)| {
-                        crate::probe_exit::TargetLatency {
-                            host,
-                            median_ms,
-                            p95_ms,
-                            ok_count: ok as usize,
-                            attempts: attempts as usize,
-                            error,
-                        }
-                    })
-                    .collect(),
-                exit_ip: r.exit_ip,
-                exit_country: r.country,
-                colo: r.colo,
-                score: r.score,
-                fine_done: true,
-                error: r.error,
+            .map(|r| {
+                let mut m = ExitMeasurement {
+                    host: r.host,
+                    port: r.port,
+                    label: r.label,
+                    country_hint: r.country.clone(),
+                    tcp_median_ms: r.tcp_median_ms,
+                    tcp_p95_ms: r.tcp_p95_ms,
+                    targets: r
+                        .targets
+                        .into_iter()
+                        .map(|(host, median_ms, p95_ms, ok, attempts, error)| {
+                            crate::probe_exit::TargetLatency {
+                                host,
+                                median_ms,
+                                p95_ms,
+                                ok_count: ok as usize,
+                                attempts: attempts as usize,
+                                error,
+                            }
+                        })
+                        .collect(),
+                    exit_ip: r.exit_ip,
+                    exit_country: r.country,
+                    colo: r.colo,
+                    score: r.score,
+                    fine_done: true,
+                    error: r.error,
+                };
+                m.recompute_score();
+                m
             })
             .collect();
         let exit_showing_sample = exit_rows.is_empty();
@@ -515,25 +526,34 @@ impl RouteForgeApp {
             .latest_combinations(5)
             .unwrap_or_default()
             .into_iter()
-            .map(|r| Combination {
-                entry_ip: r.entry_ip,
-                entry_port: r.entry_port,
-                colo: r.colo,
-                colo_note: None,
-                entry_median_ms: r.entry_median_ms,
-                entry_p95_ms: None,
-                exit_host: r.exit_host,
-                exit_country: r.exit_country,
-                exit_ip: r.exit_ip,
-                est_total_ms: r.est_total_ms,
-                score: r.score,
-                bottleneck: r.bottleneck,
+            .map(|r| {
+                // Recompute the estimate under the v0.6.8 model: a
+                // stored pre-0.6.8 est_total_ms added local exit
+                // latency and must not be shown again.
+                let distance = crate::engine::region_distance_estimate_ms(
+                    r.colo.as_deref(),
+                    r.exit_country.as_deref(),
+                );
+                Combination {
+                    entry_ip: r.entry_ip,
+                    entry_port: r.entry_port,
+                    colo: r.colo,
+                    colo_note: None,
+                    entry_median_ms: r.entry_median_ms,
+                    entry_p95_ms: None,
+                    exit_host: r.exit_host,
+                    exit_country: r.exit_country,
+                    exit_ip: r.exit_ip,
+                    est_total_ms: r.entry_median_ms + distance.unwrap_or(0.0),
+                    score: r.score,
+                    bottleneck: "已从 SQLite 恢复；估算按入口实测 + 出口地区距离档位重算（非实测，本地出口延迟不计入），真端到端以节点实连为准".to_string(),
+                }
             })
             .collect();
         let combine_meta = if combinations.is_empty() {
             String::new()
         } else {
-            "已从 SQLite 恢复最近一次组合推荐（预估总延迟为模型估算）".to_string()
+            "已从 SQLite 恢复最近一次组合推荐（估算=入口实测+地区距离档位，非实测）".to_string()
         };
         let (history_entry, history_combine) = store.history().unwrap_or_default();
         let monitor_logs = store.monitor_logs(12).unwrap_or_default();
@@ -552,7 +572,6 @@ impl RouteForgeApp {
             showing_sample,
             scan_meta,
             last_summary: None,
-            export_uuid: String::new(),
             task: None,
             job_kind: None,
             last_task_note: String::new(),
@@ -994,7 +1013,7 @@ impl RouteForgeApp {
         self.finish_task();
         self.page = Page::Combine;
         self.last_task_note = format!(
-            "一键优化完成 · {} 个组合 · 最优预估 {}",
+            "一键优化完成 · {} 个组合 · 最优估算 {}（入口实测+地区距离）",
             self.combinations.len(),
             self.combinations
                 .first()
@@ -1033,26 +1052,22 @@ impl RouteForgeApp {
                 exit_ip: m.exit_ip.clone(),
                 tcp_median_ms: m.tcp_median_ms,
                 target_median_ms: m.target_median_ms(),
+                success_rate: m.success_rate(),
                 score: m.score.unwrap_or(0.0),
             })
             .collect();
         self.combinations = combine(&entries, &exits, 5);
         if self.combinations.is_empty() {
             self.combine_meta =
-                "暂无可组合数据：需要入口扫描结果 + 出口目标矩阵结果（出口精测成功）".to_string();
+                "暂无可组合数据：需要入口扫描结果 + 可达的出口（ProxyIP 本地探活有应答）"
+                    .to_string();
             self.status_note = self.combine_meta.clone();
             return;
         }
-        let best_est = self.combinations.first().map(|c| c.est_total_ms);
         self.combine_meta = format!(
-            "基于 {} 个入口 × {} 个出口计算 · 出口段=经 ProxyIP 到目标的连接+TLS 中位数（失败目标不计）· 预估为模型估算，验收仍看入口实测中位数{}",
+            "基于 {} 个入口 × {} 个出口计算 · 排序以入口实测为主，出口只评可达/目标成功率/地区（CN 重罚、HK 慎用）· 估算=入口实测+地区距离档位（非实测），本地出口延迟不计入，真端到端以节点实连为准",
             entries.len(),
             exits.len(),
-            if best_est.is_some_and(|v| v > 500.0) {
-                " · 注意：当前最优预估仍 >500ms，出口段异常慢，不建议使用"
-            } else {
-                ""
-            }
         );
         let rows: Vec<CombinationRow> = self
             .combinations
@@ -1187,7 +1202,7 @@ impl RouteForgeApp {
                     &self.export_params(),
                 ) {
                     Ok(extra) => format!(
-                        "# 已验证且双达标入口（探活通过，中位数≤130ms 且 p95<300ms）\n{text}\n# 未验证/未达标入口（可能连不上或不稳定，谨慎使用）\n{extra}"
+                        "# 已验证+双达标+WS 通过入口（探活通过，中位数≤130ms 且 p95<300ms）\n{text}\n# 未验证/未达标/WS 未通过入口（可能连不上或不稳定，谨慎使用）\n{extra}"
                     ),
                     Err(_) => text,
                 }
@@ -1198,7 +1213,7 @@ impl RouteForgeApp {
     fn export_params(&self) -> ExportParams {
         ExportParams {
             domain: self.settings.export_domain.clone(),
-            uuid: self.export_uuid.clone(),
+            uuid: self.settings.export_uuid.clone(),
             path: self.settings.export_path.clone(),
             template: self.settings.export_template.clone(),
         }
@@ -1417,6 +1432,11 @@ struct Funnel {
     ws_ok: usize,
     dual_pass: usize,
     verified_dual: usize,
+    /// Verified + dual + WS gate = default export group size. Can be
+    /// smaller than verified_dual when one entry's WS probe failed
+    /// or is unknown while others proved WS (field question v0.6.8:
+    /// funnel 3 vs export preview 2).
+    export_primary: usize,
     tls_reset: usize,
 }
 
@@ -1445,19 +1465,22 @@ fn entry_funnel(rows: &[EntryMeasurement]) -> Funnel {
             f.tls_reset += 1;
         }
     }
+    let any_ws_ok = rows.iter().any(|m| m.ws_ok == Some(true));
+    f.export_primary = rows.iter().filter(|m| m.export_primary(any_ws_ok)).count();
     f
 }
 
 impl Funnel {
     fn line(&self) -> String {
         format!(
-            "漏斗：粗筛可用 {} → 精测 {} → 已验证 {} → WS 通过 {} → 双达标 {}（已验证+双达标 {}）",
+            "漏斗：粗筛可用 {} → 精测 {} → 已验证 {} → WS 通过 {} → 双达标 {}（已验证+双达标 {}，导出主组 {}）",
             self.coarse_ok,
             self.fine,
             self.verified,
             self.ws_ok,
             self.dual_pass,
-            self.verified_dual
+            self.verified_dual,
+            self.export_primary
         )
     }
 
@@ -1833,7 +1856,7 @@ fn entry_copy_texts(ip: &str, port: u16, colo: Option<&str>) -> (String, String,
 
 fn combo_summary_text(c: &Combination) -> String {
     format!(
-        "组合：入口 {}:{}（落地 {}，中位数 {:.0}ms，p95 {}，{}）→ 出口 {}（{}）· 预估总延迟 {:.0}ms · 综合评分 {:.0}",
+        "组合：入口 {}:{}（落地 {}，中位数 {:.0}ms，p95 {}，{}）→ 出口 {}（{}）· 估算 {:.0}ms（入口实测+地区距离档位，非实测）· 综合评分 {:.0}",
         c.entry_ip,
         c.entry_port,
         c.colo.as_deref().unwrap_or("UNK"),
@@ -2267,7 +2290,7 @@ impl RouteForgeApp {
                         "· 验收双门槛：真连接延迟中位数 ≤130ms 且 p95 <300ms，两条同时满足才算达标；丢包/抖动/吞吐记录看稳定性。",
                         "· 已验证 = 对验证域名 TLS+HTTP 探活通过，并加测 WebSocket 握手（101 才算通，路径 /）。TCP/下载/trace 通都不代表 WS 可用，逐 IP 不同。",
                         "· 导出默认只含已验证且双达标的入口；本轮若有入口 WS 探活通过，WS 失败/未测的入口降入未验证组单独分组、默认不勾选。",
-                        "· 组合预估总延迟为模型估算，最终以本地实测中位数与 p95 为准。",
+                        "· 组合估算=入口实测中位数+出口地区距离档位（非实测）；本地测的 ProxyIP 延迟不代表 Worker→ProxyIP 延迟、不计入组合，真端到端以节点实连为准。",
                     ] {
                         ui.label(RichText::new(line).size(14.0).color(TEXT));
                         ui.add_space(SP2);
@@ -2606,7 +2629,7 @@ impl RouteForgeApp {
             match best_exit {
                 Some(m) => stat_card(
                     &mut cols[1],
-                    "最优出口（实测）",
+                    "最优出口（地区/可达）",
                     m.country().unwrap_or("未知"),
                     &format!(
                         "{} · 评分 {}",
@@ -2622,10 +2645,10 @@ impl RouteForgeApp {
             match best_combo {
                 Some(c) => stat_card(
                     &mut cols[2],
-                    "组合预估总延迟",
+                    "组合估算（入口+地区距离）",
                     &format!("{:.0} ms", c.est_total_ms),
                     &format!(
-                        "{} → {}（模型估算）",
+                        "{} → {}（地区距离估算，非实测）",
                         c.colo.as_deref().unwrap_or("入口"),
                         c.exit_country.as_deref().unwrap_or("出口")
                     ),
@@ -2633,7 +2656,7 @@ impl RouteForgeApp {
                 ),
                 None => stat_card(
                     &mut cols[2],
-                    "组合预估总延迟",
+                    "组合估算（入口+地区距离）",
                     "暂无",
                     "组合计算后显示",
                     ACCENT,
@@ -2732,7 +2755,7 @@ impl RouteForgeApp {
                 self.trend_combine = false;
             }
             if ui
-                .selectable_label(self.trend_combine, "组合预估")
+                .selectable_label(self.trend_combine, "组合估算")
                 .clicked()
             {
                 self.trend_combine = true;
@@ -2810,7 +2833,7 @@ impl RouteForgeApp {
                     format!(
                         "{} · {} 个记录点 · 最新 {:.0}ms · 最低 {:.0}ms · 最高 {:.0}ms",
                         if self.trend_combine {
-                            "组合预估总延迟"
+                            "组合估算（入口+地区距离）"
                         } else {
                             "入口最优中位数"
                         },
@@ -3418,7 +3441,7 @@ impl RouteForgeApp {
         });
         ui.label(
             RichText::new(
-                "口径：每目标 3 次经 ProxyIP 的 TCP+TLS 连接中位数，超时/失败单独标错不计入延迟；出口段取各目标中位数的中位数",
+                "口径：本地测评只验证 ProxyIP 可达、目标站可达性与出口国家回显；本地延迟测的是你→ProxyIP，不代表 Worker→ProxyIP 延迟，不计入组合排序与估算。真端到端以节点实连为准。评分只看可达/成功率/地区（SG/JP/KR 优先、HK 慎用、CN 重罚）",
             )
             .size(FONT_SMALL)
             .color(TEXT_FAINT),
@@ -3637,7 +3660,7 @@ impl RouteForgeApp {
                 if ui.available_width() > 430.0 {
                     ui.add_space(SP2);
                     ui.label(
-                        RichText::new("入口 → 出口 → 组合，预估总延迟为模型估算")
+                        RichText::new("入口 → 出口 → 组合，估算=入口实测+地区距离（非实测）")
                             .size(FONT_SMALL)
                             .color(TEXT_MUTED),
                     );
@@ -3750,12 +3773,12 @@ impl RouteForgeApp {
                                 ui.add_space(SP3);
                                 ui.label(
                                     RichText::new(format!(
-                                        "预估总延迟 {:.0}ms · 综合评分 {:.0}",
+                                        "估算 {:.0}ms（入口实测+地区距离，非实测）· 综合评分 {:.0}",
                                         c.est_total_ms, c.score
                                     ))
                                     .size(FONT_BODY)
                                     .strong()
-                                    .color(if c.est_total_ms > 500.0 { WARN } else { TEXT }),
+                                    .color(TEXT),
                                 );
                             });
                             ui.add_space(SP2);
@@ -3789,7 +3812,7 @@ impl RouteForgeApp {
                             );
                             ui.add_space(SP1);
                             ui.label(RichText::new(&c.bottleneck).size(13.5).color(
-                                if c.est_total_ms > 500.0 {
+                                if c.bottleneck.starts_with("注意") {
                                     WARN
                                 } else {
                                     TEXT_MUTED
@@ -3953,12 +3976,26 @@ impl RouteForgeApp {
                 ui.add_space(SP2);
                 ui.horizontal(|ui| {
                     form_label(ui, 68.0, "UUID");
-                    ui.add_sized(
+                    let r = ui.add_sized(
                         [380.0, CTRL_H],
-                        egui::TextEdit::singleline(&mut self.export_uuid)
+                        egui::TextEdit::singleline(&mut self.settings.export_uuid)
                             .password(true)
-                            .hint_text("只在本机生成链接，不保存到数据库")
+                            .hint_text("填入后存本机数据库，重启自动回填")
                             .vertical_align(Align::Center),
+                    );
+                    changed |= r.lost_focus();
+                    ui.add_space(SP3);
+                    if secondary_button(ui, "清除 UUID", !self.settings.export_uuid.is_empty())
+                        .clicked()
+                    {
+                        self.settings.export_uuid.clear();
+                        changed = true;
+                    }
+                    ui.add_space(SP3);
+                    ui.label(
+                        RichText::new("只存本机数据库，不上传、不进仓库")
+                            .size(FONT_SMALL)
+                            .color(TEXT_FAINT),
                     );
                 });
             }
@@ -3985,7 +4022,7 @@ impl RouteForgeApp {
                 ui.add_space(SP3);
                 ui.label(
                     RichText::new(format!(
-                        "默认只导出已验证且双达标（中位数≤130 且 p95<300）；未验证/未达标 {} 个{}",
+                        "默认只导出已验证+双达标+WS 通过（与漏斗导出主组一致）；其余 {} 个{}",
                         self.unverified_count(),
                         if self.settings.export_include_unverified {
                             "将单独分组标注"
@@ -4042,12 +4079,12 @@ impl RouteForgeApp {
                             }
                         }
                         Ok(_) => format!(
-                            "预览：已验证且双达标 {} 个{} · 拖选 + Ctrl+C，或右键复制",
+                            "预览：导出主组（已验证+双达标+WS 通过）{} 个{} · 拖选 + Ctrl+C，或右键复制",
                             entries.len(),
                             if unverified.is_empty() {
                                 String::new()
                             } else {
-                                format!(" + 未验证/未达标 {} 个（单独分组）", unverified.len())
+                                format!(" + 其余 {} 个（单独分组）", unverified.len())
                             }
                         ),
                         Err(e) => e.clone(),
@@ -4310,6 +4347,58 @@ mod tests {
         assert_eq!(e.tcp_median_ms, Some(53.0));
         // Missing IP resolves to None (accurate error upstream).
         assert!(preselected_export_entry(&[row], "104.0.0.1").is_none());
+    }
+
+    #[test]
+    fn export_uuid_persists_in_local_settings() {
+        // v0.6.8 user request: UUID stored in local SQLite settings,
+        // restored on restart, clearable. Fake UUID only in tests.
+        let db = DbHandle::open_in_memory().unwrap();
+        let mut settings = Settings::load(&db);
+        assert_eq!(settings.export_uuid, "");
+        settings.export_uuid = "00000000-0000-4000-8000-000000000001".to_string();
+        settings.save(&db);
+        let restored = Settings::load(&db);
+        assert_eq!(restored.export_uuid, "00000000-0000-4000-8000-000000000001");
+        let mut cleared = restored;
+        cleared.export_uuid.clear();
+        cleared.save(&db);
+        assert_eq!(Settings::load(&db).export_uuid, "");
+    }
+
+    #[test]
+    fn funnel_export_primary_applies_ws_gate() {
+        // Field question: funnel verified+dual = 3 but export preview
+        // showed 2. The third entry's WS probe did not pass while
+        // others proved WS, so the export primary gate demotes it.
+        let mk = |ip: &str, ws_ok: Option<bool>| EntryMeasurement {
+            ip: ip.into(),
+            port: 443,
+            tcp_samples_ms: vec![50.0],
+            sample_errors: vec![None],
+            tcp_median_ms: Some(50.0),
+            tcp_p95_ms: Some(60.0),
+            jitter_ms: Some(1.0),
+            tls_ms: Some(400.0),
+            http_ok: true,
+            ws_ok,
+            ws_error: None,
+            download_mbps: Some(1.0),
+            colo: Some("HKG".into()),
+            score: Some(80.0),
+            fine_done: true,
+            alt_port_used: false,
+            error: None,
+        };
+        let rows = vec![
+            mk("192.0.2.1", Some(true)),
+            mk("192.0.2.2", Some(true)),
+            mk("192.0.2.3", Some(false)),
+        ];
+        let f = entry_funnel(&rows);
+        assert_eq!(f.verified_dual, 3);
+        assert_eq!(f.export_primary, 2);
+        assert!(f.line().contains("导出主组 2"));
     }
 
     #[test]

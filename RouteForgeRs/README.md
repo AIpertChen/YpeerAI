@@ -13,7 +13,7 @@ not provide any proxy service.
 
 ## Status
 
-GUI-first development. Current stage **G5 + v0.6.7 polish** (entry + export + exit + combination + monitoring wired; feature-complete): native GUI
+GUI-first development. Current stage **G5 + v0.6.8 polish** (entry + export + exit + combination + monitoring wired; feature-complete): native GUI
 (egui/eframe, no WebView), five pages (Dashboard / Entry Scan / Exit Test /
 Combine / Config & Monitor), dark theme, SQLite-backed settings. Entry
 scanning is real; remaining data areas show clearly labelled sample data
@@ -32,8 +32,12 @@ until their stage wires in:
 
 ## Deliverable shape
 
-Exactly two files: one portable `RouteForgeRs.exe` plus a
-`routeforgers.db` (SQLite) created next to it on first run. No installer,
+Exactly two files: one portable executable, delivered with a
+versioned file name (`RouteForgeRs-vX.Y.Z.exe`, e.g.
+`RouteForgeRs-v0.6.8.exe`, so new and old builds can sit side by side
+without overwriting each other), plus a `routeforgers.db` (SQLite)
+created next to it on first run and shared by every version in the
+same directory. No installer,
 no config files (settings live in the database), no bundled fonts (a system
 CJK font is loaded at runtime; set `ROUTEFORGERS_FONT` to override).
 The app icon is generated from code (`src/icon.rs`): build.rs embeds the
@@ -102,9 +106,11 @@ paste-ready formats: edgetunnel custom-preferred lines
 `{ip} {port} {colo} {ms}` placeholders — format verified against the
 edgetunnel docs), V2rayN `vless://` links and a Clash/mihomo YAML
 fragment (entry IP as address, your domain as SNI/Host, WS+TLS), and a
-plain `IP:port` list. The UUID is entered per export and is **never
-persisted**; export events are logged to `exports_log` (count only, no
-credentials). The tool only copies text — it never edits panel/client
+plain `IP:port` list. The UUID is persisted in the local SQLite
+settings (restored on restart, clearable from the export page); it
+stays in the local database only — never uploaded, and the db is
+gitignored / excluded from repository sync. Export events are logged
+to `exports_log` (count only, no credentials). The tool only copies text — it never edits panel/client
 configuration itself.
 
 ## Exit evaluation (G3) and global progress
@@ -112,16 +118,21 @@ configuration itself.
 ProxyIP candidates come from an editable source list plus optional
 remote https source URLs (cached in `sources_cache`). A ProxyIP forwards
 TLS by SNI to Cloudflare-hosted sites, so the probe connects to the
-ProxyIP with SNI = target host to time the user -> ProxyIP -> target
+ProxyIP with SNI = target host to probe the user -> ProxyIP -> target
 path, and reads egress IP/country from `/cdn-cgi/trace` (`ip=`/`loc=`)
-through the same endpoint. Non-Cloudflare targets may fail through a
+through the same endpoint. Local evaluation only verifies
+reachability, target availability and egress country: locally
+measured latency is user -> ProxyIP, not the Worker -> ProxyIP leg
+of the real route, so it never enters exit scoring magnitudes or
+combination estimates (v0.6.8). Non-Cloudflare targets may fail through a
 ProxyIP and are recorded as such. Default candidates are the
 community-documented regional ProxyIP domains
 (`proxyip.{sg,jp,kr,hk,us,de}.cmliussss.net`); their reachability was
 not verifiable from the build machine (intercepted egress), so the UI
 labels them unverified and the first local run is the verification.
 SG/JP/KR score a preference bonus; HK is penalized and flagged as not
-recommended for AI login-class targets.
+recommended for AI login-class targets; CN egress is heavily
+penalized (it defeats the route's purpose).
 
 Every background job (entry/exit/optimize/monitor) drives a global
 progress system: the top bar always shows task name, current phase,
@@ -132,13 +143,14 @@ three-segment optimize bar, and the dashboard a task-status card.
 ## Combination (G4)
 
 Top entries x top exits are ranked into Top-5 combinations (at most two
-per exit host for diversity). The estimated total latency replaces the
-user->ProxyIP leg already inside the target matrix with the measured
-entry median: `est = entry_median + max(target_avg - exit_tcp, 15% of
-target_avg)`. It is a ranking estimate, labelled as such; acceptance
-still uses the measured entry dual gates (median <= 130 ms AND
-p95 < 300 ms). Each card explains the
-bottleneck segment. One-click optimize chains entry scan -> exit
+per exit host for diversity). Ranking is driven by the measured entry
+(median/p95/verified/WS); exits contribute suitability only
+(reachable, target success rate, egress country). The displayed
+estimate is `entry_median + region-distance tier` (entry colo region
+-> exit region, coarse geography buckets), labelled as an estimate,
+not a measurement; true end-to-end latency is whatever the imported
+node measures. Acceptance still uses the measured entry dual gates
+(median <= 130 ms AND p95 < 300 ms). One-click optimize chains entry scan -> exit
 evaluation -> combination with a three-segment progress bar, and the
 dashboard cards show the real best entry/exit/combination.
 
