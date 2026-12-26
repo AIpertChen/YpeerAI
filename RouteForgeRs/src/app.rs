@@ -25,10 +25,9 @@ mod token {
     pub const SP2: f32 = 8.0;
     pub const SP3: f32 = 12.0;
     pub const SP4: f32 = 16.0;
-    pub const SP5: f32 = 24.0;
     pub const PAGE_PAD_X: f32 = 24.0;
-    pub const PAGE_PAD_Y: f32 = 20.0;
-    pub const PANEL_PAD: i8 = 18;
+    pub const PAGE_PAD_Y: f32 = 14.0;
+    pub const PANEL_PAD: i8 = 12;
     // Type scale (five tiers)
     pub const FONT_PAGE: f32 = 27.0;
     pub const FONT_SECTION: f32 = 18.0;
@@ -39,9 +38,9 @@ mod token {
     // Radii / control sizes
     pub const RADIUS_CARD: u8 = 14;
     pub const RADIUS_CTRL: u8 = 9;
-    pub const CTRL_H: f32 = 36.0;
+    pub const CTRL_H: f32 = 32.0;
     pub const NAV_ITEM_H: f32 = 58.0;
-    pub const ROW_H: f32 = 30.0;
+    pub const ROW_H: f32 = 28.0;
     // Colors: layered blue-violet backgrounds, cyan/violet neon accents
     pub const BG_APP: Color32 = Color32::from_rgb(0x0E, 0x12, 0x2C);
     pub const BG_PANEL: Color32 = Color32::from_rgb(0x13, 0x18, 0x38);
@@ -61,6 +60,10 @@ mod token {
     pub const WARN: Color32 = Color32::from_rgb(0xFF, 0xBE, 0x5C);
     pub const WARN_BG: Color32 = Color32::from_rgb(0x33, 0x27, 0x12);
     pub const WARN_BORDER: Color32 = Color32::from_rgb(0x6E, 0x52, 0x1C);
+    pub const SECONDARY_FILL: Color32 = Color32::from_rgb(0x1E, 0x2A, 0x5E);
+    pub const SECONDARY_FG: Color32 = Color32::from_rgb(0xDC, 0xE6, 0xFF);
+    pub const SECONDARY_FILL_DISABLED: Color32 = Color32::from_rgb(0x1A, 0x21, 0x47);
+    pub const ROW_SELECTED: Color32 = Color32::from_rgb(0x33, 0x2B, 0x7A);
 }
 use token::*;
 
@@ -137,6 +140,8 @@ pub struct Settings {
     pub exit_fine_count: usize,
     pub exit_concurrency: usize,
     pub monitor_threshold_pct: usize,
+    pub export_max_ms: usize,
+    pub export_include_unverified: bool,
 }
 
 impl Settings {
@@ -170,6 +175,9 @@ impl Settings {
             exit_fine_count: parse_usize("exit_fine_count", 20),
             exit_concurrency: parse_usize("exit_concurrency", 50),
             monitor_threshold_pct: parse_usize("monitor_threshold_pct", 30),
+            export_max_ms: parse_usize("export_max_ms", 130),
+            export_include_unverified: store.get_setting_or("export_include_unverified", "0")
+                == "1",
         }
     }
 
@@ -202,6 +210,34 @@ impl Settings {
             ("export_domain".to_string(), self.export_domain.clone()),
             ("export_path".to_string(), self.export_path.clone()),
             ("export_template".to_string(), self.export_template.clone()),
+            ("exit_sources".to_string(), self.exit_sources.clone()),
+            (
+                "exit_source_urls".to_string(),
+                self.exit_source_urls.clone(),
+            ),
+            ("exit_targets".to_string(), self.exit_targets.clone()),
+            (
+                "exit_fine_count".to_string(),
+                self.exit_fine_count.to_string(),
+            ),
+            (
+                "exit_concurrency".to_string(),
+                self.exit_concurrency.to_string(),
+            ),
+            (
+                "monitor_threshold_pct".to_string(),
+                self.monitor_threshold_pct.to_string(),
+            ),
+            ("export_max_ms".to_string(), self.export_max_ms.to_string()),
+            (
+                "export_include_unverified".to_string(),
+                if self.export_include_unverified {
+                    "1"
+                } else {
+                    "0"
+                }
+                .to_string(),
+            ),
         ];
         store.save_settings_async(pairs);
     }
@@ -332,6 +368,20 @@ pub struct RouteForgeApp {
     history_entry: Vec<(String, f64)>,
     history_combine: Vec<(String, f64)>,
     trend_combine: bool,
+    entry_config_open: bool,
+    exit_config_open: bool,
+    selected_entry: Option<usize>,
+    selected_exit: Option<usize>,
+    selected_combo: Option<usize>,
+    detail_entry: Option<usize>,
+    detail_exit: Option<usize>,
+    show_about: bool,
+    show_criteria: bool,
+    export_only_ip: Option<String>,
+    toast: Option<(String, Instant)>,
+    export_preview: String,
+    export_preview_cache: String,
+    export_preview_selection: String,
 }
 
 impl RouteForgeApp {
@@ -375,11 +425,12 @@ impl RouteForgeApp {
                         tcp_p95_ms: r.tcp_p95_ms,
                         jitter_ms: None,
                         tls_ms: r.tls_ms,
+                        http_ok: r.http_ok,
                         download_mbps: r.download_mbps,
                         colo: r.colo,
                         score: r.score,
-                        fine_done: r.tls_ms.is_some(),
-                        error: None,
+                        fine_done: r.tls_ms.is_some() || r.error.is_some(),
+                        error: r.error,
                     })
                     .collect();
                 if rows.is_empty() {
@@ -507,6 +558,20 @@ impl RouteForgeApp {
             history_entry,
             history_combine,
             trend_combine: false,
+            entry_config_open: false,
+            exit_config_open: false,
+            selected_entry: None,
+            selected_exit: None,
+            selected_combo: None,
+            detail_entry: None,
+            detail_exit: None,
+            show_about: false,
+            show_criteria: false,
+            export_only_ip: None,
+            toast: None,
+            export_preview: String::new(),
+            export_preview_cache: String::new(),
+            export_preview_selection: String::new(),
         }
     }
 
@@ -919,9 +984,11 @@ impl RouteForgeApp {
     /// Compute Top-5 combinations from current entry/exit rows and
     /// persist them (combine run in SQLite).
     fn compute_combinations(&mut self) {
+        let has_verified = self.entry_rows.iter().any(|m| m.verified());
         let entries: Vec<EntryCand> = self
             .entry_rows
             .iter()
+            .filter(|m| !has_verified || m.verified())
             .filter_map(|m| {
                 m.tcp_median_ms.map(|median_ms| EntryCand {
                     ip: m.ip.clone(),
@@ -986,15 +1053,48 @@ impl RouteForgeApp {
         );
     }
 
-    /// Top-N measured entries for export (empty before the first scan).
+    /// Verified entries for export (v0.6.1): TLS+HTTP probe against the
+    /// verification host succeeded and median within threshold, best
+    /// first. Unverified entries are excluded by default.
     fn export_entries(&self) -> Vec<ExportEntry> {
+        self.export_candidates(true)
+    }
+
+    fn export_unverified_entries(&self) -> Vec<ExportEntry> {
+        if self.settings.export_include_unverified {
+            self.export_candidates(false)
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn export_candidates(&self, verified: bool) -> Vec<ExportEntry> {
         if self.showing_sample {
             return Vec::new();
         }
-        self.entry_rows
+        let mut rows: Vec<&EntryMeasurement> = self
+            .entry_rows
             .iter()
             .filter(|m| m.tcp_median_ms.is_some())
-            .take(self.settings.export_top_n.max(1))
+            .filter(|m| m.verified() == verified)
+            .filter(|m| {
+                m.tcp_median_ms
+                    .is_some_and(|ms| ms <= self.settings.export_max_ms.max(1) as f64)
+            })
+            .filter(|m| self.export_only_ip.as_deref().is_none_or(|ip| ip == m.ip))
+            .collect();
+        rows.sort_by(|a, b| {
+            a.tcp_median_ms
+                .unwrap_or(f64::MAX)
+                .partial_cmp(&b.tcp_median_ms.unwrap_or(f64::MAX))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        rows.into_iter()
+            .take(if self.export_only_ip.is_some() {
+                1
+            } else {
+                self.settings.export_top_n.max(1)
+            })
             .map(|m| ExportEntry {
                 ip: m.ip.clone(),
                 port: m.port,
@@ -1002,6 +1102,38 @@ impl RouteForgeApp {
                 tcp_median_ms: m.tcp_median_ms,
             })
             .collect()
+    }
+
+    fn unverified_count(&self) -> usize {
+        if self.showing_sample {
+            return 0;
+        }
+        self.entry_rows
+            .iter()
+            .filter(|m| m.tcp_median_ms.is_some() && !m.verified())
+            .count()
+    }
+
+    /// Grouped export text shared by config page and top menu.
+    fn build_export_text(&self) -> Result<String, String> {
+        let entries = self.export_entries();
+        let unverified = self.export_unverified_entries();
+        generate(self.settings.export_format, &entries, &self.export_params()).map(|text| {
+            if unverified.is_empty() {
+                text
+            } else {
+                match generate(
+                    self.settings.export_format,
+                    &unverified,
+                    &self.export_params(),
+                ) {
+                    Ok(extra) => format!(
+                        "# 已验证入口（TLS+HTTP 探活通过）\n{text}\n# 未验证入口（可能连不上，谨慎使用）\n{extra}"
+                    ),
+                    Err(_) => text,
+                }
+            }
+        })
     }
 
     fn export_params(&self) -> ExportParams {
@@ -1082,6 +1214,8 @@ pub fn apply_theme(ctx: &egui::Context) {
     visuals.panel_fill = BG_PANEL;
     visuals.window_fill = BG_APP;
     visuals.extreme_bg_color = BG_INPUT;
+    visuals.text_edit_bg_color = Some(BG_INPUT);
+    visuals.weak_text_color = Some(TEXT_MUTED);
     visuals.faint_bg_color = BG_CARD;
     visuals.code_bg_color = BG_INPUT;
     visuals.hyperlink_color = ACCENT;
@@ -1200,7 +1334,10 @@ fn primary_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> egui::Respon
     let (fill, fg) = if enabled {
         (PRIMARY_FILL, Color32::WHITE)
     } else {
-        (Color32::from_rgb(0x2E, 0x35, 0x63), TEXT_MUTED)
+        (
+            Color32::from_rgb(0x2E, 0x35, 0x63),
+            Color32::from_rgb(0xA8, 0xB2, 0xD8),
+        )
     };
     ui.add_enabled(
         enabled,
@@ -1211,16 +1348,42 @@ fn primary_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> egui::Respon
                 if enabled { ACCENT2 } else { BORDER_SOFT },
             ))
             .corner_radius(egui::CornerRadius::same(10))
-            .min_size(egui::vec2(232.0, 44.0)),
+            .min_size(egui::vec2(196.0, 38.0)),
     )
 }
 
 fn secondary_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> egui::Response {
+    // Explicit deep fill + light text in every state (v0.6.1 contrast fix:
+    // the default weak fill rendered pale with washed-out text on Windows).
+    let (fill, fg, border) = if enabled {
+        (SECONDARY_FILL, SECONDARY_FG, BORDER)
+    } else {
+        (
+            SECONDARY_FILL_DISABLED,
+            Color32::from_rgb(0x8B, 0x96, 0xC4),
+            BORDER_SOFT,
+        )
+    };
     ui.add_enabled(
         enabled,
-        egui::Button::new(RichText::new(label).size(FONT_BODY).color(TEXT))
+        egui::Button::new(RichText::new(label).size(FONT_BODY).color(fg))
+            .fill(fill)
+            .stroke(egui::Stroke::new(1.0_f32, border))
             .corner_radius(egui::CornerRadius::same(10))
-            .min_size(egui::vec2(104.0, 44.0)),
+            .min_size(egui::vec2(92.0, 38.0)),
+    )
+}
+
+/// Small expand/collapse toggle for page configuration areas.
+fn config_toggle(ui: &mut egui::Ui, open: bool) -> egui::Response {
+    secondary_button(
+        ui,
+        if open {
+            "收起配置 −"
+        } else {
+            "展开配置 +"
+        },
+        true,
     )
 }
 
@@ -1253,7 +1416,10 @@ fn cell(
             egui::Align2::RIGHT_CENTER,
         ),
     };
-    ui.painter().text(pos, anchor, text, font, color);
+    // Clip to the cell so long hosts never overlap the next column.
+    ui.painter()
+        .with_clip_rect(rect.expand2(egui::vec2(2.0, 0.0)))
+        .text(pos, anchor, text, font, color);
 }
 
 /// Fixed-width form label, left-aligned, vertically centered with controls.
@@ -1268,38 +1434,6 @@ fn form_label(ui: &mut egui::Ui, width: f32, text: &str) {
     );
 }
 
-/// Custom progress bar: track + proportional fill (no knob at 0%).
-fn progress_bar(ui: &mut egui::Ui, fraction: f32, text: &str) {
-    let width = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 22.0), egui::Sense::hover());
-    let painter = ui.painter();
-    painter.rect_filled(rect, 11.0, BG_INPUT);
-    painter.rect_stroke(
-        rect,
-        11.0,
-        egui::Stroke::new(1.0_f32, BORDER_SOFT),
-        egui::StrokeKind::Inside,
-    );
-    let frac = fraction.clamp(0.0, 1.0);
-    if frac > 0.0 {
-        let fill = egui::Rect::from_min_size(
-            rect.min,
-            egui::vec2((rect.width() * frac).max(22.0), rect.height()),
-        );
-        painter.rect_filled(fill, 11.0, ACCENT2);
-    }
-    painter.text(
-        egui::pos2(rect.left() + SP3, rect.center().y),
-        egui::Align2::LEFT_CENTER,
-        text,
-        egui::FontId::proportional(13.5),
-        TEXT,
-    );
-}
-
-/// Segmented phase progress: completed phases get a check, the current
-/// phase is highlighted with its own bar and counts, pending phases are
-/// faint. Used on entry/exit/combine/monitor pages.
 fn segmented_progress(ui: &mut egui::Ui, phases: &[PhaseState], current: usize) {
     if phases.is_empty() {
         return;
@@ -1375,14 +1509,14 @@ fn stat_card(ui: &mut egui::Ui, title: &str, value: &str, sub: &str, accent: Col
         .inner_margin(egui::Margin::same(PANEL_PAD))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.set_min_height(96.0);
+            ui.set_min_height(76.0);
             ui.vertical(|ui| {
                 ui.label(RichText::new(title).size(13.0).color(TEXT_MUTED));
                 ui.add_space(SP2);
                 // Fixed-height value slot: big numbers share one baseline
                 // across cards regardless of glyph shape.
                 ui.allocate_ui_with_layout(
-                    egui::vec2(ui.available_width(), 40.0),
+                    egui::vec2(ui.available_width(), 34.0),
                     Layout::left_to_right(Align::Center),
                     |ui| {
                         ui.label(
@@ -1403,22 +1537,81 @@ fn fmt_ms(v: Option<f64>) -> String {
         .unwrap_or_else(|| "—".to_string())
 }
 
+/// Short Chinese label for a fine-probe failure classification.
+fn error_short(error: Option<&str>) -> &'static str {
+    match error {
+        Some(e) if e.contains("timeout") => "超时",
+        Some(e) if e.contains("reset") => "重置",
+        Some(e) if e.contains("cert") => "证书",
+        Some(e) if e.contains("refused") => "拒绝",
+        Some(e) if e.contains("unreachable") => "不可达",
+        Some(e) if e.contains("http") => "HTTP",
+        Some(_) => "失败",
+        None => "—",
+    }
+}
+
 fn entry_row_strings(rank: usize, m: &EntryMeasurement) -> [String; 9] {
+    let tls = match m.tls_ms {
+        Some(v) => format!("{v:.0}ms"),
+        None if m.fine_done => error_short(m.error.as_deref()).to_string(),
+        None => "未测".to_string(),
+    };
+    let download = match m.download_mbps {
+        Some(v) => format!("{v:.1}MB/s"),
+        None if m.fine_done && m.tls_ms.is_some() => error_short(m.error.as_deref()).to_string(),
+        None => "未测".to_string(),
+    };
+    let colo = match m.colo.as_deref() {
+        Some(c) if !c.is_empty() && c != "UNK" => c.to_string(),
+        _ if m.fine_done => "UNK".to_string(),
+        _ => "未测".to_string(),
+    };
     [
         rank.to_string(),
         m.ip.clone(),
         m.port.to_string(),
         fmt_ms(m.tcp_median_ms),
         fmt_ms(m.tcp_p95_ms),
-        fmt_ms(m.tls_ms),
-        m.download_mbps
-            .map(|s| format!("{s:.1}MB/s"))
-            .unwrap_or_else(|| "—".to_string()),
-        m.colo.clone().unwrap_or_else(|| "—".to_string()),
+        tls,
+        download,
+        colo,
         m.score
             .map(|s| format!("{s:.0}"))
             .unwrap_or_else(|| "—".to_string()),
     ]
+}
+
+/// Left-click selection toggle: click selected row again to clear.
+fn toggle_selection(current: Option<usize>, clicked: usize) -> Option<usize> {
+    if current == Some(clicked) {
+        None
+    } else {
+        Some(clicked)
+    }
+}
+
+/// Copy payloads for an entry row context menu.
+fn entry_copy_texts(ip: &str, port: u16, colo: Option<&str>) -> (String, String, String) {
+    (
+        ip.to_string(),
+        format!("{ip}:{port}"),
+        format!("{ip}:{port}#{}", colo.unwrap_or("CF")),
+    )
+}
+
+fn combo_summary_text(c: &Combination) -> String {
+    format!(
+        "组合：入口 {}:{}（落地 {}，中位数 {:.0}ms）→ 出口 {}（{}）· 预估总延迟 {:.0}ms · 综合评分 {:.0}",
+        c.entry_ip,
+        c.entry_port,
+        c.colo.as_deref().unwrap_or("UNK"),
+        c.entry_median_ms,
+        c.exit_host,
+        c.exit_country.as_deref().unwrap_or("未知"),
+        c.est_total_ms,
+        c.score
+    )
 }
 
 impl eframe::App for RouteForgeApp {
@@ -1433,6 +1626,7 @@ impl eframe::App for RouteForgeApp {
         }
         self.monitor_tick(ctx);
         self.poll_job_events(ctx);
+        self.menu_bar(ctx);
         self.top_bar(ctx);
         self.side_nav(ctx);
         egui::CentralPanel::default()
@@ -1445,7 +1639,7 @@ impl eframe::App for RouteForgeApp {
                 // Page header: accent bar + title + subtitle, one rhythm.
                 ui.horizontal(|ui| {
                     let (bar, _) =
-                        ui.allocate_exact_size(egui::vec2(5.0, 44.0), egui::Sense::hover());
+                        ui.allocate_exact_size(egui::vec2(5.0, 38.0), egui::Sense::hover());
                     ui.painter().rect_filled(bar, 2.5, ACCENT);
                     ui.add_space(SP2);
                     ui.vertical(|ui| {
@@ -1461,21 +1655,405 @@ impl eframe::App for RouteForgeApp {
                         );
                     });
                 });
-                ui.add_space(SP4);
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| match self.page {
-                        Page::Dashboard => self.page_dashboard(ui),
-                        Page::EntryScan => self.page_entry(ui),
-                        Page::ExitTest => self.page_exit(ui),
-                        Page::Combine => self.page_combine(ui),
-                        Page::ConfigMonitor => self.page_config(ui),
-                    });
+                ui.add_space(SP3);
+                // Data pages manage their own scroll area so tables/cards
+                // fill all remaining height (v0.6.1); dashboard/config
+                // keep a page scroll.
+                match self.page {
+                    Page::Dashboard | Page::ConfigMonitor => {
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| match self.page {
+                                Page::Dashboard => self.page_dashboard(ui),
+                                _ => self.page_config(ui),
+                            });
+                    }
+                    Page::EntryScan => self.page_entry(ui),
+                    Page::ExitTest => self.page_exit(ui),
+                    Page::Combine => self.page_combine(ui),
+                }
+                self.detail_windows(ctx);
+                self.help_windows(ctx);
+                self.toast_overlay(ctx);
             });
     }
 }
 
 impl RouteForgeApp {
+    /// Copy to clipboard with a transient toast (visible on every page).
+    fn copy_with_toast(&mut self, ctx: &egui::Context, text: String, what: &str) {
+        ctx.copy_text(text);
+        self.toast = Some((format!("已复制{what}"), Instant::now()));
+        self.status_note = format!("已复制{what}");
+    }
+
+    fn toast_overlay(&mut self, ctx: &egui::Context) {
+        let Some((msg, at)) = &self.toast else {
+            return;
+        };
+        if at.elapsed() > std::time::Duration::from_millis(2600) {
+            self.toast = None;
+            return;
+        }
+        let msg = msg.clone();
+        ctx.request_repaint_after(std::time::Duration::from_millis(200));
+        egui::Area::new(egui::Id::new("copy_toast"))
+            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -28.0))
+            .interactable(false)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(BG_SELECTED)
+                    .stroke(egui::Stroke::new(1.0_f32, ACCENT))
+                    .corner_radius(egui::CornerRadius::same(10))
+                    .inner_margin(egui::Margin::symmetric(16, 9))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(msg).size(14.0).strong().color(TEXT));
+                    });
+            });
+    }
+
+    /// Entry/exit detail popups (right-click 查看详情).
+    fn detail_windows(&mut self, ctx: &egui::Context) {
+        if let Some(i) = self.detail_entry {
+            if let Some(m) = self.entry_rows.get(i).cloned() {
+                let mut open = true;
+                egui::Window::new(format!("入口详情 · {}", m.ip))
+                    .open(&mut open)
+                    .collapsible(false)
+                    .resizable(false)
+                    .show(ctx, |ui| {
+                        ui.set_min_width(320.0);
+                        let rows = [
+                            ("入口", format!("{}:{}", m.ip, m.port)),
+                            ("落地 colo", m.colo.clone().unwrap_or_else(|| "UNK".into())),
+                            (
+                                "已验证",
+                                if m.verified() {
+                                    "是（TLS+HTTP 探活通过）".into()
+                                } else {
+                                    "否（可能连不上）".into()
+                                },
+                            ),
+                            ("TCP 中位数", fmt_ms(m.tcp_median_ms)),
+                            ("TCP p95", fmt_ms(m.tcp_p95_ms)),
+                            ("抖动", fmt_ms(m.jitter_ms)),
+                            (
+                                "TLS",
+                                m.tls_ms
+                                    .map(|v| format!("{v:.0}ms"))
+                                    .unwrap_or_else(|| error_short(m.error.as_deref()).into()),
+                            ),
+                            (
+                                "下载",
+                                m.download_mbps
+                                    .map(|v| format!("{v:.1}MB/s"))
+                                    .unwrap_or_else(|| "未测".into()),
+                            ),
+                            (
+                                "评分",
+                                m.score
+                                    .map(|v| format!("{v:.0}"))
+                                    .unwrap_or_else(|| "—".into()),
+                            ),
+                            (
+                                "采样",
+                                m.tcp_samples_ms
+                                    .iter()
+                                    .map(|v| format!("{v:.0}"))
+                                    .collect::<Vec<_>>()
+                                    .join(" / "),
+                            ),
+                        ];
+                        for (k, v) in rows {
+                            ui.horizontal(|ui| {
+                                form_label(ui, 92.0, k);
+                                ui.label(RichText::new(v).size(14.0).color(TEXT));
+                            });
+                        }
+                        if let Some(e) = &m.error {
+                            ui.label(
+                                RichText::new(format!("失败原因：{e}"))
+                                    .size(13.0)
+                                    .color(WARN),
+                            );
+                        }
+                    });
+                if !open {
+                    self.detail_entry = None;
+                }
+            } else {
+                self.detail_entry = None;
+            }
+        }
+        if let Some(i) = self.detail_exit {
+            if let Some(m) = self.exit_rows.get(i).cloned() {
+                let mut open = true;
+                egui::Window::new(format!("出口详情 · {}", m.host))
+                    .open(&mut open)
+                    .collapsible(false)
+                    .resizable(false)
+                    .show(ctx, |ui| {
+                        ui.set_min_width(340.0);
+                        let rows = [
+                            ("ProxyIP", format!("{}:{}", m.host, m.port)),
+                            (
+                                "出口 IP",
+                                m.exit_ip.clone().unwrap_or_else(|| "未知".into()),
+                            ),
+                            (
+                                "国家",
+                                m.country()
+                                    .map(|c| c.to_string())
+                                    .unwrap_or_else(|| "未知".into()),
+                            ),
+                            ("colo", m.colo.clone().unwrap_or_else(|| "UNK".into())),
+                            ("TCP 中位数", fmt_ms(m.tcp_median_ms)),
+                            ("TCP p95", fmt_ms(m.tcp_p95_ms)),
+                            (
+                                "评分",
+                                m.score
+                                    .map(|v| format!("{v:.0}"))
+                                    .unwrap_or_else(|| "—".into()),
+                            ),
+                        ];
+                        for (k, v) in rows {
+                            ui.horizontal(|ui| {
+                                form_label(ui, 92.0, k);
+                                ui.label(RichText::new(v).size(14.0).color(TEXT));
+                            });
+                        }
+                        ui.separator();
+                        ui.label(RichText::new("目标矩阵").size(14.0).strong().color(TEXT));
+                        for t in &m.targets {
+                            ui.horizontal(|ui| {
+                                form_label(ui, 150.0, &t.host);
+                                ui.label(
+                                    RichText::new(match t.median_ms {
+                                        Some(v) => format!("{v:.0}ms"),
+                                        None => error_short(t.error.as_deref()).into(),
+                                    })
+                                    .size(14.0)
+                                    .color(TEXT),
+                                );
+                            });
+                        }
+                        if let Some(e) = &m.error {
+                            ui.label(
+                                RichText::new(format!("失败原因：{e}"))
+                                    .size(13.0)
+                                    .color(WARN),
+                            );
+                        }
+                    });
+                if !open {
+                    self.detail_exit = None;
+                }
+            } else {
+                self.detail_exit = None;
+            }
+        }
+    }
+
+    /// Commercial-style top menu bar (v0.6.1): every item calls the same
+    /// logic as the page buttons; page bodies stay data-first.
+    fn menu_bar(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::top("menu_bar")
+            .exact_height(36.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(BG_PANEL)
+                    .inner_margin(egui::Margin::symmetric(12, 4))
+                    .stroke(egui::Stroke::new(1.0_f32, BORDER_SOFT)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal_centered(|ui| {
+                    let busy = self.scan_state != ScanState::Idle;
+                    ui.menu_button(RichText::new("扫描").size(14.5).color(TEXT), |ui| {
+                        if ui
+                            .add_enabled(!busy, egui::Button::new("开始入口扫描"))
+                            .clicked()
+                        {
+                            self.page = Page::EntryScan;
+                            self.start_entry_scan();
+                            ui.close();
+                        }
+                        if ui
+                            .add_enabled(!busy, egui::Button::new("开始出口测评"))
+                            .clicked()
+                        {
+                            self.page = Page::ExitTest;
+                            self.start_exit_scan(false);
+                            ui.close();
+                        }
+                        if ui
+                            .add_enabled(!busy, egui::Button::new("一键全自动优化"))
+                            .clicked()
+                        {
+                            self.start_optimize();
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui
+                            .add_enabled(busy, egui::Button::new("停止当前任务"))
+                            .clicked()
+                        {
+                            self.cancel_job();
+                            ui.close();
+                        }
+                    });
+                    ui.menu_button(RichText::new("导出").size(14.5).color(TEXT), |ui| {
+                        for format in [
+                            ExportFormat::Edgetunnel,
+                            ExportFormat::V2rayN,
+                            ExportFormat::Clash,
+                            ExportFormat::IpPort,
+                        ] {
+                            if ui.button(format!("复制{}配置", format.label())).clicked() {
+                                self.settings.export_format = format;
+                                self.save_settings();
+                                match self.build_export_text() {
+                                    Ok(text) => {
+                                        let n = self.export_entries().len()
+                                            + self.export_unverified_entries().len();
+                                        let ctx2 = ui.ctx().clone();
+                                        self.copy_with_toast(
+                                            &ctx2,
+                                            text,
+                                            &format!("{n} 条{}配置", format.label()),
+                                        );
+                                        self.store.log_export_async(
+                                            crate::runtime::utc_now_string(),
+                                            format.key().to_string(),
+                                            format!("{n} entries"),
+                                        );
+                                    }
+                                    Err(e) => {
+                                        self.status_note = e;
+                                        self.page = Page::ConfigMonitor;
+                                    }
+                                }
+                                ui.close();
+                            }
+                        }
+                        ui.separator();
+                        if ui.button("打开导出设置").clicked() {
+                            self.page = Page::ConfigMonitor;
+                            ui.close();
+                        }
+                    });
+                    ui.menu_button(RichText::new("监控").size(14.5).color(TEXT), |ui| {
+                        let mut enabled = self.settings.monitor_enabled;
+                        if ui.checkbox(&mut enabled, "定时复测").changed() {
+                            self.settings.monitor_enabled = enabled;
+                            self.save_settings();
+                        }
+                        ui.horizontal(|ui| {
+                            ui.label("间隔（分钟）");
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut self.settings.monitor_interval_min)
+                                        .range(5..=720),
+                                )
+                                .changed()
+                            {
+                                self.save_settings();
+                            }
+                        });
+                        if ui.button("立即复测").clicked() {
+                            self.page = Page::ConfigMonitor;
+                            self.start_monitor();
+                            ui.close();
+                        }
+                        if ui.button("监控日志").clicked() {
+                            self.page = Page::ConfigMonitor;
+                            ui.close();
+                        }
+                    });
+                    ui.menu_button(RichText::new("设置").size(14.5).color(TEXT), |ui| {
+                        if ui.button("入口扫描参数（候选/并发/精测）").clicked() {
+                            self.page = Page::EntryScan;
+                            self.entry_config_open = true;
+                            ui.close();
+                        }
+                        if ui.button("验证域名（自有 edgetunnel 域名）").clicked() {
+                            self.page = Page::EntryScan;
+                            ui.close();
+                        }
+                        if ui.button("ProxyIP 源与目标站").clicked() {
+                            self.page = Page::ExitTest;
+                            self.exit_config_open = true;
+                            ui.close();
+                        }
+                        if ui.button("导出与监控设置").clicked() {
+                            self.page = Page::ConfigMonitor;
+                            ui.close();
+                        }
+                    });
+                    ui.menu_button(RichText::new("帮助").size(14.5).color(TEXT), |ui| {
+                        if ui.button("验收口径说明").clicked() {
+                            self.show_criteria = true;
+                            ui.close();
+                        }
+                        if ui.button("关于 RouteForgeRs").clicked() {
+                            self.show_about = true;
+                            ui.close();
+                        }
+                    });
+                });
+            });
+    }
+
+    fn help_windows(&mut self, ctx: &egui::Context) {
+        if self.show_criteria {
+            let mut open = true;
+            egui::Window::new("验收口径")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .show(ctx, |ui| {
+                    ui.set_max_width(460.0);
+                    for line in [
+                        "· 真连接延迟中位数 ≤130ms 为验收线；p95/丢包/抖动/吞吐只记录看稳定性。",
+                        "· 已验证 = 对验证域名 TLS+HTTP 探活通过（trace 或根路径拿到 HTTP 响应）。TCP/下载通不代表可用，逐 IP 不同。",
+                        "· 导出默认只含已验证且中位数达标的入口；未验证单独分组、默认不勾选。",
+                        "· 组合预估总延迟为模型估算，最终以本地实测中位数为准。",
+                    ] {
+                        ui.label(RichText::new(line).size(14.0).color(TEXT));
+                        ui.add_space(SP2);
+                    }
+                });
+            self.show_criteria = open;
+        }
+        if self.show_about {
+            let mut open = true;
+            egui::Window::new("关于 RouteForgeRs")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .show(ctx, |ui| {
+                    ui.set_max_width(420.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "RouteForgeRs 线路优选器 v{}",
+                            env!("CARGO_PKG_VERSION")
+                        ))
+                        .size(16.0)
+                        .strong()
+                        .color(TEXT),
+                    );
+                    ui.add_space(SP2);
+                    ui.label(
+                        RichText::new(
+                            "自动寻找 Cloudflare 入口 × 出口最优组合的诊断优化工具。只生成配置文本供复制确认，不内置节点、不自动改配置；全部数据存同目录 routeforgers.db。",
+                        )
+                        .size(14.0)
+                        .color(TEXT_MUTED),
+                    );
+                });
+            self.show_about = open;
+        }
+    }
+
     fn top_bar(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("status_bar")
             .exact_height(92.0)
@@ -1813,7 +2391,7 @@ impl RouteForgeApp {
                 None => stat_card(&mut cols[3], "综合评分", "暂无", "入口 × 出口加权", ACCENT2),
             }
         });
-        ui.add_space(SP5);
+        ui.add_space(SP3);
         let idle = self.scan_state == ScanState::Idle;
         if primary_button(
             ui,
@@ -1828,7 +2406,7 @@ impl RouteForgeApp {
         {
             self.start_optimize();
         }
-        ui.add_space(SP5);
+        ui.add_space(SP3);
         section_title(ui, "任务状态");
         ui.add_space(SP3);
         panel(ui, |ui| {
@@ -1884,7 +2462,7 @@ impl RouteForgeApp {
             ui.add_space(SP1);
             ui.label(RichText::new(exit_note).size(13.5).color(TEXT_MUTED));
         });
-        ui.add_space(SP5);
+        ui.add_space(SP3);
         ui.horizontal(|ui| {
             section_title(ui, "延迟趋势");
             ui.add_space(SP4);
@@ -1916,7 +2494,7 @@ impl RouteForgeApp {
         panel(ui, |ui| {
             let width = ui.available_width();
             let (rect, _resp) =
-                ui.allocate_exact_size(egui::vec2(width, 210.0), egui::Sense::hover());
+                ui.allocate_exact_size(egui::vec2(width, 270.0), egui::Sense::hover());
             let painter = ui.painter_at(rect);
             for i in 1..4 {
                 let y = rect.top() + rect.height() * i as f32 / 4.0;
@@ -2009,158 +2587,179 @@ impl RouteForgeApp {
 
     fn page_entry(&mut self, ui: &mut egui::Ui) {
         let mut changed = false;
+        // Compact toolbar: actions + one-line parameter summary; the full
+        // parameter form is collapsible and closed by default (v0.6.1),
+        // so the ranking table owns the page.
         panel(ui, |ui| {
-            section_title(ui, "扫描参数");
-            ui.label(
-                RichText::new("自动保存到 SQLite，重启不丢")
-                    .size(FONT_SMALL)
-                    .color(TEXT_MUTED),
-            );
-            ui.add_space(SP4);
-            // Two label+control pairs per row; label column and control
-            // height are fixed tokens so rows align exactly.
-            let label_w = 96.0;
-            let ctrl_w = 132.0;
-            for row in 0..3 {
-                ui.horizontal(|ui| {
-                    let (l1, l2) = match row {
-                        0 => ("候选数量", "并发"),
-                        1 => ("端口", "显示 Top N"),
-                        _ => ("精测数量", "测试域名"),
-                    };
-                    form_label(ui, label_w, l1);
-                    changed |= match row {
-                        0 => ui
-                            .add_sized(
-                                [ctrl_w, CTRL_H],
-                                egui::DragValue::new(&mut self.settings.candidate_count)
-                                    .range(100..=20000)
-                                    .speed(50),
-                            )
-                            .changed(),
-                        1 => ui
-                            .add_sized(
-                                [ctrl_w, CTRL_H],
-                                egui::DragValue::new(&mut self.settings.port).range(1..=65535),
-                            )
-                            .changed(),
-                        _ => ui
-                            .add_sized(
-                                [ctrl_w, CTRL_H],
-                                egui::DragValue::new(&mut self.settings.fine_count)
-                                    .range(10..=500)
-                                    .speed(5),
-                            )
-                            .changed(),
-                    };
-                    let used = (label_w + ctrl_w) * 2.0 + SP5;
-                    let gap = (ui.available_width() - used).max(SP5);
-                    ui.add_space(gap);
-                    form_label(ui, label_w, l2);
-                    changed |= match row {
-                        0 => ui
-                            .add_sized(
-                                [ctrl_w, CTRL_H],
-                                egui::DragValue::new(&mut self.settings.concurrency)
-                                    .range(10..=1000)
-                                    .speed(5),
-                            )
-                            .changed(),
-                        1 => ui
-                            .add_sized(
-                                [ctrl_w, CTRL_H],
-                                egui::DragValue::new(&mut self.settings.top_n).range(5..=100),
-                            )
-                            .changed(),
-                        _ => {
-                            let resp = ui.add_sized(
-                                [ctrl_w + 68.0, CTRL_H],
-                                egui::TextEdit::singleline(&mut self.settings.test_host)
-                                    .vertical_align(Align::Center),
-                            );
-                            resp.lost_focus()
-                        }
-                    };
-                });
-                ui.add_space(SP2);
-            }
-            ui.add_space(SP3);
             ui.horizontal(|ui| {
                 let idle = self.scan_state == ScanState::Idle;
-                let label = if idle { "开始扫描" } else { "扫描中…" };
-                if primary_button(ui, label, idle).clicked() {
+                if primary_button(ui, if idle { "开始扫描" } else { "扫描中…" }, idle).clicked()
+                {
                     self.start_entry_scan();
                 }
-                ui.add_space(SP3);
-                let stop_enabled = self.scan_state == ScanState::Running;
-                if secondary_button(ui, "停止", stop_enabled).clicked() {
+                if secondary_button(ui, "停止", self.scan_state == ScanState::Running).clicked() {
                     self.cancel_job();
                 }
+                ui.add_space(SP2);
+                form_label(ui, 68.0, "验证域名");
+                let r = ui.add_sized(
+                    [196.0, CTRL_H],
+                    egui::TextEdit::singleline(&mut self.settings.test_host)
+                        .hint_text("可填自己的 edgetunnel 域名")
+                        .background_color(BG_INPUT)
+                        .text_color(TEXT)
+                        .vertical_align(Align::Center),
+                );
+                if r.lost_focus() {
+                    changed = true;
+                }
+                if ui.available_width() > 430.0 {
+                    ui.label(
+                        RichText::new(format!(
+                            "候选 {} · 并发 {} · 精测 {} · Top {}",
+                            self.settings.candidate_count,
+                            self.settings.concurrency,
+                            self.settings.fine_count,
+                            self.settings.top_n
+                        ))
+                        .size(13.5)
+                        .color(TEXT_MUTED),
+                    );
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if config_toggle(ui, self.entry_config_open).clicked() {
+                        self.entry_config_open = !self.entry_config_open;
+                    }
+                });
             });
+            if self.entry_config_open {
+                ui.add_space(SP3);
+                ui.separator();
+                ui.add_space(SP2);
+                // Two compact rows, three label+control pairs each.
+                let label_w = 68.0;
+                let ctrl_w = 104.0;
+                for row in 0..2 {
+                    ui.horizontal(|ui| {
+                        let labels: [&str; 3] = if row == 0 {
+                            ["候选数量", "并发", "端口"]
+                        } else {
+                            ["精测数量", "显示 Top N", "测试域名"]
+                        };
+                        for (col, label) in labels.iter().enumerate() {
+                            if col > 0 {
+                                ui.add_space(SP4);
+                            }
+                            form_label(ui, label_w, label);
+                            changed |= match (row, col) {
+                                (0, 0) => ui
+                                    .add_sized(
+                                        [ctrl_w, CTRL_H],
+                                        egui::DragValue::new(&mut self.settings.candidate_count)
+                                            .range(100..=20000)
+                                            .speed(50),
+                                    )
+                                    .changed(),
+                                (0, 1) => ui
+                                    .add_sized(
+                                        [ctrl_w, CTRL_H],
+                                        egui::DragValue::new(&mut self.settings.concurrency)
+                                            .range(10..=1000)
+                                            .speed(5),
+                                    )
+                                    .changed(),
+                                (0, _) => ui
+                                    .add_sized(
+                                        [ctrl_w, CTRL_H],
+                                        egui::DragValue::new(&mut self.settings.port)
+                                            .range(1..=65535),
+                                    )
+                                    .changed(),
+                                (1, 0) => ui
+                                    .add_sized(
+                                        [ctrl_w, CTRL_H],
+                                        egui::DragValue::new(&mut self.settings.fine_count)
+                                            .range(10..=500)
+                                            .speed(5),
+                                    )
+                                    .changed(),
+                                (1, 1) => ui
+                                    .add_sized(
+                                        [ctrl_w, CTRL_H],
+                                        egui::DragValue::new(&mut self.settings.top_n)
+                                            .range(5..=100),
+                                    )
+                                    .changed(),
+                                _ => ui
+                                    .add_sized(
+                                        [ctrl_w + 76.0, CTRL_H],
+                                        egui::TextEdit::singleline(&mut self.settings.test_host)
+                                            .vertical_align(Align::Center),
+                                    )
+                                    .lost_focus(),
+                            };
+                        }
+                    });
+                    ui.add_space(SP2);
+                }
+                ui.label(
+                    RichText::new("参数自动保存到 SQLite · 两阶段扫描：TCP 粗筛 → TLS/下载精测")
+                        .size(FONT_SMALL)
+                        .color(TEXT_FAINT),
+                );
+            }
             ui.add_space(SP2);
-            ui.label(
-                RichText::new("两阶段扫描：TCP 粗筛 → TLS/下载精测，结果流式写入 SQLite，界面不卡")
-                    .size(13.5)
-                    .color(TEXT_MUTED),
-            );
-            ui.add_space(SP4);
-            let progress_text = match self.scan_state {
-                ScanState::Idle => "进度：未开始".to_string(),
-                ScanState::Running => format!("扫描中 {:.0}%", self.progress * 100.0),
-                ScanState::Cancelling => "正在停止…".to_string(),
-            };
-            progress_bar(ui, self.progress, &progress_text);
-            ui.add_space(SP3);
             match &self.task {
                 Some(task) if task.kind == TaskKind::Entry || task.kind == TaskKind::Optimize => {
                     segmented_progress(ui, &task.phases, task.current);
                 }
-                _ => {
-                    segmented_progress(
-                        ui,
-                        &[
-                            PhaseState {
-                                label: "入口粗筛".into(),
-                                done: 0,
-                                total: 0,
-                            },
-                            PhaseState {
-                                label: "入口精测".into(),
-                                done: 0,
-                                total: 0,
-                            },
-                        ],
-                        0,
-                    );
-                }
+                _ => segmented_progress(
+                    ui,
+                    &[
+                        PhaseState {
+                            label: "入口粗筛".into(),
+                            done: 0,
+                            total: 0,
+                        },
+                        PhaseState {
+                            label: "入口精测".into(),
+                            done: 0,
+                            total: 0,
+                        },
+                    ],
+                    0,
+                ),
             }
         });
         if changed {
             self.save_settings();
             self.status_note = "参数已保存到 SQLite".to_string();
         }
-        if !self.status_note.is_empty() {
-            ui.add_space(SP2);
-            ui.label(RichText::new(&self.status_note).size(14.0).color(ACCENT));
-        }
-        ui.add_space(SP5);
-        section_title(ui, "入口排名");
         ui.add_space(SP3);
-        if self.showing_sample {
-            sample_banner(
-                ui,
-                "下表 2000 行为版式示例（虚拟化渲染演示），不是真实测量结果；点开始扫描后替换为实测排名。",
-            );
-        } else if !self.scan_meta.is_empty() {
-            ui.label(RichText::new(&self.scan_meta).size(13.5).color(TEXT_MUTED));
+        ui.horizontal(|ui| {
+            section_title(ui, "入口排名");
             ui.add_space(SP3);
-        }
+            let meta = if self.showing_sample {
+                "示例数据（2000 行虚拟化演示），点开始扫描替换为实测".to_string()
+            } else if !self.scan_meta.is_empty() {
+                self.scan_meta.clone()
+            } else {
+                String::new()
+            };
+            ui.label(RichText::new(meta).size(FONT_SMALL).color(TEXT_MUTED));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(
+                    RichText::new("左键选中 · 右键菜单")
+                        .size(FONT_SMALL)
+                        .color(TEXT_FAINT),
+                );
+            });
+        });
+        ui.add_space(SP2);
         self.entry_table(ui);
     }
 
-    fn entry_table(&self, ui: &mut egui::Ui) {
-        // Column spec: (header, base width, alignment). Widths scale with
-        // the window so the table never drifts or overflows.
+    fn entry_table(&mut self, ui: &mut egui::Ui) {
         let spec: [(&str, f32, Align); 9] = [
             ("排名", 56.0, Align::Center),
             ("入口 IP", 156.0, Align::Min),
@@ -2175,9 +2774,8 @@ impl RouteForgeApp {
         let base_total: f32 = spec.iter().map(|c| c.1).sum();
         let scale = (ui.available_width() / base_total).clamp(0.72, 1.12);
         let widths: Vec<f32> = spec.iter().map(|c| c.1 * scale).collect();
-
-        // Header band.
-        egui::Frame::new()
+        // Header band; clicking it clears the selection.
+        let header = egui::Frame::new()
             .fill(Color32::from_rgb(0x1A, 0x20, 0x52))
             .stroke(egui::Stroke::new(1.0_f32, BORDER_SOFT))
             .corner_radius(egui::CornerRadius::same(RADIUS_CTRL))
@@ -2189,10 +2787,12 @@ impl RouteForgeApp {
                         cell(ui, *w, *align, h, ACCENT, 14.0, true);
                     }
                 });
-            });
+            })
+            .response;
+        if header.interact(egui::Sense::click()).clicked() {
+            self.selected_entry = None;
+        }
         ui.add_space(SP1);
-        // Rows to display: sample before first scan; real results after
-        // (live top-100 while scanning, Top N once finished).
         let display_rows: Vec<[String; 9]> = if self.showing_sample {
             self.sample_rows.clone()
         } else {
@@ -2216,119 +2816,163 @@ impl RouteForgeApp {
             );
             return;
         }
-        // Virtualized: only visible rows are drawn, thousands stay 60fps.
+        // Table fills all remaining page height (v0.6.1 data-first layout).
+        let table_h = ui.available_height().max(160.0);
+        enum Act {
+            Copy(String, &'static str),
+            Export(String),
+            Detail(usize),
+        }
+        let mut action: Option<Act> = None;
+        let mut clicked_row: Option<usize> = None;
+        let selected = self.selected_entry;
+        let sample = self.showing_sample;
         egui::ScrollArea::vertical()
-            .max_height(360.0)
+            .id_salt("entry_table")
+            .max_height(table_h)
             .auto_shrink([false, false])
             .show_rows(ui, ROW_H + 4.0, display_rows.len(), |ui, range| {
                 for i in range {
                     let row = &display_rows[i];
-                    let fill = if i % 2 == 0 {
-                        Color32::TRANSPARENT
-                    } else {
+                    let (rect, resp) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), ROW_H + 4.0),
+                        egui::Sense::click(),
+                    );
+                    let fill = if selected == Some(i) {
+                        ROW_SELECTED
+                    } else if resp.hovered() {
+                        BG_HOVER
+                    } else if i % 2 == 1 {
                         ROW_ALT
+                    } else {
+                        Color32::TRANSPARENT
                     };
-                    egui::Frame::new()
-                        .fill(fill)
-                        .corner_radius(egui::CornerRadius::same(6))
-                        .inner_margin(egui::Margin::symmetric(8, 2))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 0.0;
-                                for (ci, ((_, _, align), (text, w))) in
-                                    spec.iter().zip(row.iter().zip(widths.iter())).enumerate()
-                                {
-                                    let color = if ci == 7 { ACCENT2 } else { TEXT };
-                                    cell(ui, *w, *align, text, color, FONT_TABLE, false);
-                                }
-                            });
+                    ui.painter().rect_filled(rect, 6.0, fill);
+                    if selected == Some(i) {
+                        ui.painter().rect_stroke(
+                            rect,
+                            6.0,
+                            egui::Stroke::new(1.0_f32, ACCENT),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    let inner = rect.shrink2(egui::vec2(8.0, 2.0));
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            for (ci, ((_, _, align), (text, w))) in
+                                spec.iter().zip(row.iter().zip(widths.iter())).enumerate()
+                            {
+                                let color = if ci >= 5
+                                    && matches!(
+                                        text.as_str(),
+                                        "超时"
+                                            | "重置"
+                                            | "证书"
+                                            | "拒绝"
+                                            | "不可达"
+                                            | "HTTP"
+                                            | "失败"
+                                            | "UNK"
+                                    ) {
+                                    WARN
+                                } else if ci == 7 {
+                                    ACCENT2
+                                } else {
+                                    TEXT
+                                };
+                                cell(ui, *w, *align, text, color, FONT_TABLE, false);
+                            }
                         });
+                    });
+                    if resp.clicked() {
+                        clicked_row = Some(i);
+                    }
+                    if resp.secondary_clicked() {
+                        clicked_row = Some(i);
+                    }
+                    let ip = row[1].clone();
+                    let port: u16 = row[2].parse().unwrap_or(443);
+                    let colo = if row[7] == "—" {
+                        None
+                    } else {
+                        Some(row[7].clone())
+                    };
+                    resp.context_menu(|ui| {
+                        ui.set_min_width(220.0);
+                        ui.label(
+                            RichText::new(format!("入口 {ip}:{port}"))
+                                .size(13.5)
+                                .strong()
+                                .color(ACCENT),
+                        );
+                        ui.separator();
+                        let (c_ip, c_ipport, c_edge) = entry_copy_texts(&ip, port, colo.as_deref());
+                        if ui.button("复制 IP").clicked() {
+                            action = Some(Act::Copy(c_ip, "入口 IP"));
+                            ui.close();
+                        }
+                        if ui.button("复制 IP:端口").clicked() {
+                            action = Some(Act::Copy(c_ipport, "IP:端口"));
+                            ui.close();
+                        }
+                        if ui.button("复制 edgetunnel 行").clicked() {
+                            action = Some(Act::Copy(c_edge, "edgetunnel 行"));
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui
+                            .add_enabled(!sample, egui::Button::new("用此入口导出"))
+                            .clicked()
+                        {
+                            action = Some(Act::Export(ip.clone()));
+                            ui.close();
+                        }
+                        if ui
+                            .add_enabled(!sample, egui::Button::new("查看详情"))
+                            .clicked()
+                        {
+                            action = Some(Act::Detail(i));
+                            ui.close();
+                        }
+                        if sample {
+                            ui.label(
+                                RichText::new("示例行：实测后可导出/看详情")
+                                    .size(FONT_SMALL)
+                                    .color(TEXT_FAINT),
+                            );
+                        }
+                    });
                 }
             });
+        if let Some(i) = clicked_row {
+            // Right-click also selects; left-click toggles. A context-menu
+            // action on the same frame keeps the row selected.
+            if action.is_some() || self.selected_entry != Some(i) {
+                self.selected_entry = Some(i);
+            } else {
+                self.selected_entry = toggle_selection(self.selected_entry, i);
+            }
+        }
+        match action {
+            Some(Act::Copy(text, what)) => {
+                let ctx = ui.ctx().clone();
+                self.copy_with_toast(&ctx, text, what);
+            }
+            Some(Act::Export(ip)) => {
+                self.export_only_ip = Some(ip.clone());
+                self.page = Page::ConfigMonitor;
+                self.status_note = format!("导出已预选入口 {ip}，在配置页复制即可");
+            }
+            Some(Act::Detail(i)) => self.detail_entry = Some(i),
+            None => {}
+        }
     }
 
     fn page_exit(&mut self, ui: &mut egui::Ui) {
         let mut changed = false;
+        // Compact toolbar + collapsible source/target config (v0.6.1).
         panel(ui, |ui| {
-            section_title(ui, "出口源与目标");
-            ui.label(
-                RichText::new(
-                    "ProxyIP 按 SNI 转发到 Cloudflare 站点；默认源为社区公开域名（未在本机验证可达，首跑即验证，失败逐条显示）",
-                )
-                .size(FONT_SMALL)
-                .color(TEXT_MUTED),
-            );
-            ui.add_space(SP4);
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.label(
-                        RichText::new("ProxyIP 源（每行 host:port#国家）")
-                            .size(13.5)
-                            .color(TEXT_MUTED),
-                    );
-                    ui.add_space(SP1);
-                    let r = ui.add_sized(
-                        [430.0, 118.0],
-                        egui::TextEdit::multiline(&mut self.settings.exit_sources)
-                            .font(egui::FontId::monospace(13.0)),
-                    );
-                    changed |= r.lost_focus();
-                });
-                ui.add_space(SP4);
-                ui.vertical(|ui| {
-                    ui.label(
-                        RichText::new("远程源 URL（可选，每行一个 https）")
-                            .size(13.5)
-                            .color(TEXT_MUTED),
-                    );
-                    ui.add_space(SP1);
-                    let r = ui.add_sized(
-                        [360.0, 52.0],
-                        egui::TextEdit::multiline(&mut self.settings.exit_source_urls)
-                            .hint_text("https://example.com/proxyip.txt")
-                            .font(egui::FontId::monospace(13.0)),
-                    );
-                    changed |= r.lost_focus();
-                    ui.add_space(SP3);
-                    ui.label(
-                        RichText::new("目标站（逗号分隔）")
-                            .size(13.5)
-                            .color(TEXT_MUTED),
-                    );
-                    ui.add_space(SP1);
-                    let r = ui.add_sized(
-                        [360.0, CTRL_H],
-                        egui::TextEdit::singleline(&mut self.settings.exit_targets)
-                            .vertical_align(Align::Center),
-                    );
-                    changed |= r.lost_focus();
-                });
-            });
-            ui.add_space(SP3);
-            ui.horizontal(|ui| {
-                form_label(ui, 96.0, "精测数量");
-                changed |= ui
-                    .add_sized(
-                        [110.0, CTRL_H],
-                        egui::DragValue::new(&mut self.settings.exit_fine_count).range(1..=100),
-                    )
-                    .changed();
-                ui.add_space(SP3);
-                form_label(ui, 72.0, "并发");
-                changed |= ui
-                    .add_sized(
-                        [110.0, CTRL_H],
-                        egui::DragValue::new(&mut self.settings.exit_concurrency).range(5..=200),
-                    )
-                    .changed();
-                ui.add_space(SP4);
-                ui.label(
-                    RichText::new("SG/JP/KR 优先；HK 出口不建议用于 AI 登录类目标")
-                        .size(13.5)
-                        .color(WARN),
-                );
-            });
-            ui.add_space(SP4);
             ui.horizontal(|ui| {
                 let idle = self.scan_state == ScanState::Idle;
                 if primary_button(
@@ -2344,19 +2988,106 @@ impl RouteForgeApp {
                 {
                     self.start_exit_scan(false);
                 }
-                ui.add_space(SP3);
                 if secondary_button(ui, "停止", self.scan_state == ScanState::Running).clicked() {
                     self.cancel_job();
                 }
+                ui.add_space(SP2);
+                let source_lines = self
+                    .settings
+                    .exit_sources
+                    .lines()
+                    .filter(|l| !l.trim().is_empty())
+                    .count();
+                if ui.available_width() > 540.0 {
+                    ui.label(
+                        RichText::new(format!(
+                            "源 {} 条 · 目标 {} · 精测 {} · 并发 {}",
+                            source_lines,
+                            self.settings.exit_targets,
+                            self.settings.exit_fine_count,
+                            self.settings.exit_concurrency
+                        ))
+                        .size(13.5)
+                        .color(TEXT_MUTED),
+                    );
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if config_toggle(ui, self.exit_config_open).clicked() {
+                        self.exit_config_open = !self.exit_config_open;
+                    }
+                });
             });
-            ui.add_space(SP4);
-            let progress_text = match self.scan_state {
-                ScanState::Idle => "进度：未开始".to_string(),
-                ScanState::Running => format!("测评中 {:.0}%", self.progress * 100.0),
-                ScanState::Cancelling => "正在停止…".to_string(),
-            };
-            progress_bar(ui, self.progress, &progress_text);
-            ui.add_space(SP3);
+            if self.exit_config_open {
+                ui.add_space(SP3);
+                ui.separator();
+                ui.add_space(SP2);
+                ui.label(
+                    RichText::new(
+                        "ProxyIP 按 SNI 转发；默认源为社区公开域名（未在本机验证可达，首跑即验证）· SG/JP/KR 优先，HK 不建议用于 AI 登录类目标",
+                    )
+                    .size(FONT_SMALL)
+                    .color(TEXT_MUTED),
+                );
+                ui.add_space(SP2);
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new("ProxyIP 源（每行 host:port#国家）")
+                                .size(FONT_SMALL)
+                                .color(TEXT_MUTED),
+                        );
+                        let r = ui.add_sized(
+                            [400.0, 76.0],
+                            egui::TextEdit::multiline(&mut self.settings.exit_sources)
+                                .font(egui::FontId::monospace(13.0)),
+                        );
+                        changed |= r.lost_focus();
+                    });
+                    ui.add_space(SP3);
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new("远程源 URL（可选，每行一个 https）")
+                                .size(FONT_SMALL)
+                                .color(TEXT_MUTED),
+                        );
+                        let r = ui.add_sized(
+                            [340.0, 44.0],
+                            egui::TextEdit::multiline(&mut self.settings.exit_source_urls)
+                                .hint_text("https://example.com/proxyip.txt")
+                                .font(egui::FontId::monospace(13.0)),
+                        );
+                        changed |= r.lost_focus();
+                    });
+                });
+                ui.add_space(SP2);
+                ui.horizontal(|ui| {
+                    form_label(ui, 68.0, "目标站");
+                    let r = ui.add_sized(
+                        [360.0, CTRL_H],
+                        egui::TextEdit::singleline(&mut self.settings.exit_targets)
+                            .vertical_align(Align::Center),
+                    );
+                    changed |= r.lost_focus();
+                    ui.add_space(SP3);
+                    form_label(ui, 68.0, "精测数量");
+                    changed |= ui
+                        .add_sized(
+                            [96.0, CTRL_H],
+                            egui::DragValue::new(&mut self.settings.exit_fine_count).range(1..=100),
+                        )
+                        .changed();
+                    ui.add_space(SP3);
+                    form_label(ui, 48.0, "并发");
+                    changed |= ui
+                        .add_sized(
+                            [96.0, CTRL_H],
+                            egui::DragValue::new(&mut self.settings.exit_concurrency)
+                                .range(5..=200),
+                        )
+                        .changed();
+                });
+            }
+            ui.add_space(SP2);
             match &self.task {
                 Some(task) if task.kind == TaskKind::Exit || task.kind == TaskKind::Optimize => {
                     segmented_progress(ui, &task.phases, task.current);
@@ -2383,29 +3114,31 @@ impl RouteForgeApp {
             self.save_settings();
             self.status_note = "出口设置已保存到 SQLite".to_string();
         }
-        if !self.status_note.is_empty() {
-            ui.add_space(SP2);
-            ui.label(RichText::new(&self.status_note).size(14.0).color(ACCENT));
-        }
-        ui.add_space(SP5);
-        section_title(ui, "出口排名");
         ui.add_space(SP3);
-        if self.exit_showing_sample {
-            sample_banner(
-                ui,
-                "尚无出口测评结果；点开始出口测评后显示真实排名（出口 IP/国家由 trace 回显实测）。",
-            );
-        } else if !self.exit_meta.is_empty() {
-            ui.label(RichText::new(&self.exit_meta).size(13.5).color(TEXT_MUTED));
+        ui.horizontal(|ui| {
+            section_title(ui, "出口排名");
             ui.add_space(SP3);
-        }
+            let meta = if self.exit_showing_sample {
+                "尚无测评结果，点开始出口测评后显示真实排名".to_string()
+            } else {
+                self.exit_meta.clone()
+            };
+            ui.label(RichText::new(meta).size(FONT_SMALL).color(TEXT_MUTED));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(
+                    RichText::new("左键选中 · 右键菜单")
+                        .size(FONT_SMALL)
+                        .color(TEXT_FAINT),
+                );
+            });
+        });
+        ui.add_space(SP2);
         self.exit_table(ui);
     }
 
-    fn exit_table(&self, ui: &mut egui::Ui) {
+    fn exit_table(&mut self, ui: &mut egui::Ui) {
         let targets = parse_targets(&self.settings.exit_targets);
         let shown_targets: Vec<String> = targets.iter().take(4).cloned().collect();
-        // Columns: 出口 国家 出口IP TCP + targets + 评分 状态
         let mut spec: Vec<(String, f32, Align)> = vec![
             ("出口".into(), 210.0, Align::Min),
             ("国家".into(), 56.0, Align::Center),
@@ -2420,7 +3153,7 @@ impl RouteForgeApp {
         let base_total: f32 = spec.iter().map(|c| c.1).sum();
         let scale = (ui.available_width() / base_total).clamp(0.66, 1.1);
         let widths: Vec<f32> = spec.iter().map(|c| c.1 * scale).collect();
-        egui::Frame::new()
+        let header = egui::Frame::new()
             .fill(Color32::from_rgb(0x1A, 0x20, 0x52))
             .stroke(egui::Stroke::new(1.0_f32, BORDER_SOFT))
             .corner_radius(egui::CornerRadius::same(RADIUS_CTRL))
@@ -2432,7 +3165,11 @@ impl RouteForgeApp {
                         cell(ui, *w, *align, h, ACCENT, 13.5, true);
                     }
                 });
-            });
+            })
+            .response;
+        if header.interact(egui::Sense::click()).clicked() {
+            self.selected_exit = None;
+        }
         ui.add_space(SP1);
         if self.exit_rows.is_empty() {
             ui.label(RichText::new("暂无数据").size(FONT_BODY).color(TEXT_MUTED));
@@ -2473,85 +3210,118 @@ impl RouteForgeApp {
                 row
             })
             .collect();
+        let hosts: Vec<(String, u16)> = self
+            .exit_rows
+            .iter()
+            .map(|m| (m.host.clone(), m.port))
+            .collect();
+        let table_h = ui.available_height().max(160.0);
+        enum Act {
+            Copy(String, &'static str),
+            Detail(usize),
+        }
+        let mut action: Option<Act> = None;
+        let mut clicked_row: Option<usize> = None;
+        let mut right_clicked_row: Option<usize> = None;
+        let selected = self.selected_exit;
         egui::ScrollArea::vertical()
-            .max_height(320.0)
+            .id_salt("exit_table")
+            .max_height(table_h)
             .auto_shrink([false, false])
             .show_rows(ui, ROW_H + 4.0, rows.len(), |ui, range| {
                 for i in range {
                     let row = &rows[i];
-                    let fill = if i % 2 == 0 {
-                        Color32::TRANSPARENT
-                    } else {
+                    let (rect, resp) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), ROW_H + 4.0),
+                        egui::Sense::click(),
+                    );
+                    let fill = if selected == Some(i) {
+                        ROW_SELECTED
+                    } else if resp.hovered() {
+                        BG_HOVER
+                    } else if i % 2 == 1 {
                         ROW_ALT
+                    } else {
+                        Color32::TRANSPARENT
                     };
-                    egui::Frame::new()
-                        .fill(fill)
-                        .corner_radius(egui::CornerRadius::same(6))
-                        .inner_margin(egui::Margin::symmetric(8, 2))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 0.0;
-                                for (ci, ((_, _, align), (text, w))) in
-                                    spec.iter().zip(row.iter().zip(widths.iter())).enumerate()
-                                {
-                                    let color = if ci == 1 {
-                                        ACCENT2
-                                    } else if ci == spec.len() - 1 && text == "HK 慎用" {
-                                        WARN
-                                    } else {
-                                        TEXT
-                                    };
-                                    cell(ui, *w, *align, text, color, 13.5, false);
-                                }
-                            });
+                    ui.painter().rect_filled(rect, 6.0, fill);
+                    if selected == Some(i) {
+                        ui.painter().rect_stroke(
+                            rect,
+                            6.0,
+                            egui::Stroke::new(1.0_f32, ACCENT),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    let inner = rect.shrink2(egui::vec2(8.0, 2.0));
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            for (ci, ((_, _, align), (text, w))) in
+                                spec.iter().zip(row.iter().zip(widths.iter())).enumerate()
+                            {
+                                let color = if ci == 1 {
+                                    ACCENT2
+                                } else if ci == spec.len() - 1 && text == "HK 慎用" {
+                                    WARN
+                                } else {
+                                    TEXT
+                                };
+                                cell(ui, *w, *align, text, color, 13.5, false);
+                            }
                         });
+                    });
+                    if resp.clicked() {
+                        clicked_row = Some(i);
+                    }
+                    if resp.secondary_clicked() {
+                        right_clicked_row = Some(i);
+                    }
+                    let (host, port) = hosts[i].clone();
+                    resp.context_menu(|ui| {
+                        ui.set_min_width(220.0);
+                        ui.label(
+                            RichText::new(format!("出口 {host}:{port}"))
+                                .size(13.5)
+                                .strong()
+                                .color(ACCENT),
+                        );
+                        ui.separator();
+                        if ui.button("复制 ProxyIP").clicked() {
+                            action = Some(Act::Copy(host.clone(), "ProxyIP"));
+                            ui.close();
+                        }
+                        if ui.button("复制 IP:端口").clicked() {
+                            action = Some(Act::Copy(format!("{host}:{port}"), "IP:端口"));
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.button("查看详情").clicked() {
+                            action = Some(Act::Detail(i));
+                            ui.close();
+                        }
+                    });
                 }
             });
+        if let Some(i) = right_clicked_row {
+            self.selected_exit = Some(i);
+        } else if let Some(i) = clicked_row {
+            self.selected_exit = toggle_selection(self.selected_exit, i);
+        }
+        match action {
+            Some(Act::Copy(text, what)) => {
+                let ctx = ui.ctx().clone();
+                self.copy_with_toast(&ctx, text, what);
+            }
+            Some(Act::Detail(i)) => self.detail_exit = Some(i),
+            None => {}
+        }
     }
 
     fn page_combine(&mut self, ui: &mut egui::Ui) {
+        // Compact control strip: buttons + segmented progress (v0.6.1);
+        // combination cards below own the rest of the page.
         panel(ui, |ui| {
-            section_title(ui, "一键优化进度");
-            ui.add_space(SP3);
-            match &self.task {
-                Some(task) if task.kind == TaskKind::Optimize => {
-                    segmented_progress(ui, &task.phases, task.current);
-                    ui.add_space(SP3);
-                    progress_bar(
-                        ui,
-                        task.overall,
-                        &format!(
-                            "一键优化 {:.0}% · {}",
-                            task.overall * 100.0,
-                            task.eta_text()
-                        ),
-                    );
-                }
-                _ => {
-                    segmented_progress(
-                        ui,
-                        &[
-                            PhaseState {
-                                label: "入口扫描".into(),
-                                done: 0,
-                                total: 0,
-                            },
-                            PhaseState {
-                                label: "出口测评".into(),
-                                done: 0,
-                                total: 0,
-                            },
-                            PhaseState {
-                                label: "组合计算".into(),
-                                done: 0,
-                                total: 0,
-                            },
-                        ],
-                        0,
-                    );
-                }
-            }
-            ui.add_space(SP4);
             ui.horizontal(|ui| {
                 let idle = self.scan_state == ScanState::Idle;
                 if primary_button(
@@ -2567,91 +3337,216 @@ impl RouteForgeApp {
                 {
                     self.start_optimize();
                 }
-                ui.add_space(SP3);
                 if secondary_button(ui, "用现有数据计算组合", idle).clicked() {
                     self.compute_combinations();
                 }
-                ui.add_space(SP3);
                 if secondary_button(ui, "停止", self.scan_state == ScanState::Running).clicked() {
                     self.cancel_job();
                 }
+                if ui.available_width() > 430.0 {
+                    ui.add_space(SP2);
+                    ui.label(
+                        RichText::new("入口 → 出口 → 组合，预估总延迟为模型估算")
+                            .size(FONT_SMALL)
+                            .color(TEXT_MUTED),
+                    );
+                }
+            });
+            ui.add_space(SP2);
+            match &self.task {
+                Some(task) if task.kind == TaskKind::Optimize => {
+                    segmented_progress(ui, &task.phases, task.current);
+                }
+                _ => segmented_progress(
+                    ui,
+                    &[
+                        PhaseState {
+                            label: "入口扫描".into(),
+                            done: 0,
+                            total: 0,
+                        },
+                        PhaseState {
+                            label: "出口测评".into(),
+                            done: 0,
+                            total: 0,
+                        },
+                        PhaseState {
+                            label: "组合计算".into(),
+                            done: 0,
+                            total: 0,
+                        },
+                    ],
+                    0,
+                ),
+            }
+        });
+        ui.add_space(SP3);
+        ui.horizontal(|ui| {
+            section_title(ui, "Top 5 组合推荐");
+            ui.add_space(SP3);
+            let meta = if self.combinations.is_empty() {
+                "尚无组合：先完成入口扫描与出口测评，或点一键全自动优化".to_string()
+            } else {
+                self.combine_meta.clone()
+            };
+            ui.label(RichText::new(meta).size(FONT_SMALL).color(TEXT_MUTED));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(
+                    RichText::new("左键选中 · 右键菜单")
+                        .size(FONT_SMALL)
+                        .color(TEXT_FAINT),
+                );
             });
         });
-        ui.add_space(SP5);
-        section_title(ui, "Top 5 组合推荐");
-        ui.add_space(SP3);
-        if self.combinations.is_empty() {
-            sample_banner(
-                ui,
-                "尚无组合：先完成入口扫描与出口测评（出口需精测成功），或点一键全自动优化。",
-            );
-        } else if !self.combine_meta.is_empty() {
-            ui.label(
-                RichText::new(&self.combine_meta)
-                    .size(13.5)
-                    .color(TEXT_MUTED),
-            );
-            ui.add_space(SP3);
+        ui.add_space(SP2);
+        let cards_h = ui.available_height().max(160.0);
+        enum Act {
+            Copy(String, &'static str),
         }
-        for (i, c) in self.combinations.iter().enumerate() {
-            panel(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(format!("组合 #{}", i + 1))
-                            .font(heading_font(19.0))
-                            .color(ACCENT),
-                    );
-                    ui.add_space(SP3);
-                    ui.label(
-                        RichText::new(format!(
-                            "预估总延迟 {:.0}ms · 综合评分 {:.0}",
-                            c.est_total_ms, c.score
+        let mut action: Option<Act> = None;
+        let mut clicked_card: Option<usize> = None;
+        let mut right_clicked_card: Option<usize> = None;
+        let selected = self.selected_combo;
+        egui::ScrollArea::vertical()
+            .id_salt("combine_cards")
+            .max_height(cards_h)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for (i, c) in self.combinations.iter().enumerate() {
+                    let frame = egui::Frame::new()
+                        .fill(if selected == Some(i) {
+                            ROW_SELECTED
+                        } else {
+                            BG_CARD
+                        })
+                        .stroke(egui::Stroke::new(
+                            1.0_f32,
+                            if selected == Some(i) {
+                                ACCENT
+                            } else {
+                                BORDER_SOFT
+                            },
                         ))
-                        .size(FONT_BODY)
-                        .strong()
-                        .color(TEXT),
+                        .corner_radius(egui::CornerRadius::same(RADIUS_CARD))
+                        .inner_margin(egui::Margin::same(PANEL_PAD))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!("组合 #{}", i + 1))
+                                        .font(heading_font(19.0))
+                                        .color(ACCENT),
+                                );
+                                ui.add_space(SP3);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "预估总延迟 {:.0}ms · 综合评分 {:.0}",
+                                        c.est_total_ms, c.score
+                                    ))
+                                    .size(FONT_BODY)
+                                    .strong()
+                                    .color(TEXT),
+                                );
+                            });
+                            ui.add_space(SP2);
+                            ui.label(
+                                RichText::new(format!(
+                                    "入口 {}:{}（落地 {}，中位数 {:.0}ms） → 出口 {}（{}）",
+                                    c.entry_ip,
+                                    c.entry_port,
+                                    c.colo.as_deref().unwrap_or("未知"),
+                                    c.entry_median_ms,
+                                    c.exit_host,
+                                    c.exit_country.as_deref().unwrap_or("未知"),
+                                ))
+                                .size(FONT_BODY)
+                                .color(TEXT),
+                            );
+                            ui.add_space(SP1);
+                            ui.label(RichText::new(&c.bottleneck).size(13.5).color(TEXT_MUTED));
+                        });
+                    let resp = frame.response.interact(egui::Sense::click());
+                    if resp.clicked() {
+                        clicked_card = Some(i);
+                    }
+                    if resp.secondary_clicked() {
+                        right_clicked_card = Some(i);
+                    }
+                    let summary = combo_summary_text(c);
+                    let (_, _, edge) =
+                        entry_copy_texts(&c.entry_ip, c.entry_port, c.colo.as_deref());
+                    resp.context_menu(|ui| {
+                        ui.set_min_width(220.0);
+                        ui.label(
+                            RichText::new(format!("组合 #{}", i + 1))
+                                .size(13.5)
+                                .strong()
+                                .color(ACCENT),
+                        );
+                        ui.separator();
+                        if ui.button("复制组合摘要").clicked() {
+                            action = Some(Act::Copy(summary.clone(), "组合摘要"));
+                            ui.close();
+                        }
+                        if ui.button("复制入口 edgetunnel 行").clicked() {
+                            action = Some(Act::Copy(edge.clone(), "edgetunnel 行"));
+                            ui.close();
+                        }
+                    });
+                    ui.add_space(SP3);
+                }
+                if self.combinations.is_empty() {
+                    ui.label(
+                        RichText::new("暂无组合数据")
+                            .size(FONT_BODY)
+                            .color(TEXT_FAINT),
                     );
-                });
-                ui.add_space(SP2);
-                ui.label(
-                    RichText::new(format!(
-                        "入口 {}:{}（落地 {}，中位数 {:.0}ms） → 出口 {}（{}）",
-                        c.entry_ip,
-                        c.entry_port,
-                        c.colo.as_deref().unwrap_or("未知"),
-                        c.entry_median_ms,
-                        c.exit_host,
-                        c.exit_country.as_deref().unwrap_or("未知"),
-                    ))
-                    .size(FONT_BODY)
-                    .color(TEXT),
-                );
-                ui.add_space(SP1);
-                ui.label(RichText::new(&c.bottleneck).size(13.5).color(TEXT_MUTED));
+                }
             });
-            ui.add_space(SP3);
+        if let Some(i) = right_clicked_card {
+            self.selected_combo = Some(i);
+        } else if let Some(i) = clicked_card {
+            self.selected_combo = toggle_selection(self.selected_combo, i);
         }
-        if !self.status_note.is_empty() {
-            ui.label(RichText::new(&self.status_note).size(14.0).color(ACCENT));
+        if let Some(Act::Copy(text, what)) = action {
+            let ctx = ui.ctx().clone();
+            self.copy_with_toast(&ctx, text, what);
         }
     }
 
     fn page_config(&mut self, ui: &mut egui::Ui) {
         let mut changed = false;
         panel(ui, |ui| {
-            section_title(ui, "配置导出");
-            ui.label(
-                RichText::new("基于最近一次入口扫描的 Top 入口生成文本，只复制不自动改配置")
-                    .size(FONT_SMALL)
-                    .color(TEXT_MUTED),
-            );
-            ui.add_space(SP4);
             ui.horizontal(|ui| {
-                form_label(ui, 96.0, "导出格式");
+                section_title(ui, "配置导出");
+                ui.add_space(SP3);
+                ui.label(
+                    RichText::new("基于最近入口扫描生成文本，只复制不自动改配置 · 预览可拖选复制")
+                        .size(FONT_SMALL)
+                        .color(TEXT_MUTED),
+                );
+                if let Some(ip) = self.export_only_ip.clone() {
+                    ui.add_space(SP3);
+                    ui.label(
+                        RichText::new(format!("已预选入口 {ip}"))
+                            .size(13.5)
+                            .strong()
+                            .color(ACCENT),
+                    );
+                    if secondary_button(ui, "清除预选", true).clicked() {
+                        self.export_only_ip = None;
+                    }
+                }
+            });
+            ui.add_space(SP3);
+            // Compact form: format/top-n and format-specific fields share
+            // rows; the preview below owns the panel (v0.6.1).
+            ui.horizontal(|ui| {
+                form_label(ui, 68.0, "导出格式");
                 let before = self.settings.export_format;
                 egui::ComboBox::from_id_salt("export_format")
                     .selected_text(self.settings.export_format.label())
-                    .width(220.0)
+                    .width(200.0)
                     .show_ui(ui, |ui| {
                         for f in [
                             ExportFormat::Edgetunnel,
@@ -2666,115 +3561,209 @@ impl RouteForgeApp {
                     changed = true;
                 }
                 ui.add_space(SP3);
-                form_label(ui, 72.0, "Top N");
+                form_label(ui, 52.0, "Top N");
                 changed |= ui
                     .add_sized(
-                        [92.0, CTRL_H],
+                        [84.0, CTRL_H],
                         egui::DragValue::new(&mut self.settings.export_top_n).range(1..=100),
                     )
                     .changed();
-            });
-            ui.add_space(SP3);
-            match self.settings.export_format {
-                ExportFormat::V2rayN | ExportFormat::Clash => {
-                    ui.horizontal(|ui| {
-                        form_label(ui, 96.0, "域名");
-                        let r = ui.add_sized(
-                            [240.0, CTRL_H],
-                            egui::TextEdit::singleline(&mut self.settings.export_domain)
-                                .hint_text("你的节点域名（SNI/Host）")
-                                .vertical_align(Align::Center),
-                        );
-                        changed |= r.lost_focus();
-                        ui.add_space(SP3);
-                        form_label(ui, 72.0, "路径");
-                        let r = ui.add_sized(
-                            [140.0, CTRL_H],
-                            egui::TextEdit::singleline(&mut self.settings.export_path)
-                                .hint_text("/")
-                                .vertical_align(Align::Center),
-                        );
-                        changed |= r.lost_focus();
-                    });
-                    ui.add_space(SP3);
-                    ui.horizontal(|ui| {
-                        form_label(ui, 96.0, "UUID");
-                        ui.add_sized(
-                            [380.0, CTRL_H],
-                            egui::TextEdit::singleline(&mut self.export_uuid)
-                                .password(true)
-                                .hint_text("只在本机生成链接，不保存到数据库")
-                                .vertical_align(Align::Center),
-                        );
-                    });
+                for preset in [10usize, 20, 50] {
+                    if ui
+                        .selectable_label(
+                            self.settings.export_top_n == preset,
+                            RichText::new(preset.to_string()).size(13.5).color(TEXT),
+                        )
+                        .clicked()
+                    {
+                        self.settings.export_top_n = preset;
+                        changed = true;
+                    }
                 }
-                ExportFormat::Edgetunnel => {
-                    ui.horizontal(|ui| {
-                        form_label(ui, 96.0, "行模板");
+                match self.settings.export_format {
+                    ExportFormat::Edgetunnel => {
+                        ui.add_space(SP3);
+                        form_label(ui, 68.0, "行模板");
                         let r = ui.add_sized(
-                            [420.0, CTRL_H],
+                            [250.0, CTRL_H],
                             egui::TextEdit::singleline(&mut self.settings.export_template)
                                 .hint_text(crate::export::DEFAULT_TEMPLATE)
                                 .vertical_align(Align::Center),
                         );
                         changed |= r.lost_focus();
-                    });
-                    ui.add_space(SP2);
-                    ui.label(
-                        RichText::new("占位符 {ip} {port} {colo} {ms}；留空用默认模板，粘贴到面板自定义优选。")
-                            .size(13.5)
-                            .color(TEXT_MUTED),
-                    );
+                    }
+                    ExportFormat::V2rayN | ExportFormat::Clash => {
+                        ui.add_space(SP3);
+                        form_label(ui, 48.0, "域名");
+                        let r = ui.add_sized(
+                            [210.0, CTRL_H],
+                            egui::TextEdit::singleline(&mut self.settings.export_domain)
+                                .hint_text("节点域名（SNI/Host）")
+                                .vertical_align(Align::Center),
+                        );
+                        changed |= r.lost_focus();
+                        ui.add_space(SP3);
+                        form_label(ui, 48.0, "路径");
+                        let r = ui.add_sized(
+                            [110.0, CTRL_H],
+                            egui::TextEdit::singleline(&mut self.settings.export_path)
+                                .hint_text("/")
+                                .vertical_align(Align::Center),
+                        );
+                        changed |= r.lost_focus();
+                    }
+                    ExportFormat::IpPort => {}
                 }
-                ExportFormat::IpPort => {}
+            });
+            if matches!(
+                self.settings.export_format,
+                ExportFormat::V2rayN | ExportFormat::Clash
+            ) {
+                ui.add_space(SP2);
+                ui.horizontal(|ui| {
+                    form_label(ui, 68.0, "UUID");
+                    ui.add_sized(
+                        [380.0, CTRL_H],
+                        egui::TextEdit::singleline(&mut self.export_uuid)
+                            .password(true)
+                            .hint_text("只在本机生成链接，不保存到数据库")
+                            .vertical_align(Align::Center),
+                    );
+                });
             }
-            ui.add_space(SP4);
+            ui.add_space(SP2);
+            ui.horizontal(|ui| {
+                form_label(ui, 92.0, "中位数上限");
+                changed |= ui
+                    .add_sized(
+                        [84.0, CTRL_H],
+                        egui::DragValue::new(&mut self.settings.export_max_ms)
+                            .range(30..=1000)
+                            .suffix(" ms"),
+                    )
+                    .changed();
+                ui.add_space(SP3);
+                changed |= ui
+                    .checkbox(
+                        &mut self.settings.export_include_unverified,
+                        RichText::new("包含未验证入口（可能连不上）")
+                            .size(14.0)
+                            .color(TEXT),
+                    )
+                    .changed();
+                ui.add_space(SP3);
+                ui.label(
+                    RichText::new(format!(
+                        "默认只导出已验证（对验证域名 TLS+HTTP 探活通过）；未验证 {} 个{}",
+                        self.unverified_count(),
+                        if self.settings.export_include_unverified {
+                            "将单独分组标注"
+                        } else {
+                            "已排除"
+                        }
+                    ))
+                    .size(FONT_SMALL)
+                    .color(WARN),
+                );
+            });
+            ui.add_space(SP3);
             let entries = self.export_entries();
-            let generated = generate(self.settings.export_format, &entries, &self.export_params());
+            let unverified = self.export_unverified_entries();
+            let generated = self.build_export_text();
             ui.horizontal(|ui| {
                 let can_copy = generated.is_ok();
-                if primary_button(ui, "生成并复制配置", can_copy).clicked() {
+                if primary_button(ui, "生成并复制全部", can_copy).clicked() {
                     if let Ok(text) = &generated {
-                        ui.ctx().copy_text(text.clone());
+                        let ctx = ui.ctx().clone();
+                        self.copy_with_toast(
+                            &ctx,
+                            text.clone(),
+                            &format!(
+                                "{} 条{}配置",
+                                entries.len() + unverified.len(),
+                                self.settings.export_format.label()
+                            ),
+                        );
                         self.store.log_export_async(
                             crate::runtime::utc_now_string(),
                             self.settings.export_format.key().to_string(),
-                            format!("{} entries", entries.len()),
-                        );
-                        self.status_note = format!(
-                            "已复制 {} 条{}配置，导出记录已写入 SQLite",
-                            entries.len(),
-                            self.settings.export_format.label()
+                            format!("{} entries", entries.len() + unverified.len()),
                         );
                     }
                 }
                 ui.add_space(SP3);
                 ui.label(
                     RichText::new(match &generated {
-                        Ok(_) => format!("预览基于 {} 个实测入口", entries.len()),
+                        Ok(_) => format!(
+                            "预览：已验证 {} 个{} · 拖选 + Ctrl+C，或右键复制",
+                            entries.len(),
+                            if unverified.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" + 未验证 {} 个（单独分组）", unverified.len())
+                            }
+                        ),
                         Err(e) => e.clone(),
                     })
                     .size(13.5)
                     .color(if generated.is_ok() { TEXT_MUTED } else { WARN }),
                 );
             });
-            ui.add_space(SP4);
-            ui.label(
-                RichText::new("导出预览")
-                    .size(FONT_BODY)
-                    .strong()
-                    .color(TEXT),
-            );
-            ui.add_space(SP2);
-            let mut preview = generated.unwrap_or_else(|e| e);
-            ui.add_sized(
-                [ui.available_width(), 168.0],
-                egui::TextEdit::multiline(&mut preview)
-                    .interactive(false)
-                    .font(egui::FontId::monospace(13.5)),
-            );
+            ui.add_space(SP3);
+            // Selectable read-only preview (v0.6.1): stateful text so mouse
+            // drag-selection + Ctrl+C work; edits revert to the generated
+            // text. Right-click: copy all / copy selection.
+            let generated_text = generated.clone().unwrap_or_else(|e| e);
+            if generated_text != self.export_preview_cache {
+                self.export_preview = generated_text.clone();
+                self.export_preview_cache = generated_text;
+                self.export_preview_selection.clear();
+            } else if self.export_preview != self.export_preview_cache {
+                self.export_preview = self.export_preview_cache.clone();
+            }
+            let preview_h = (ui.available_height() * 0.42).clamp(190.0, 320.0);
+            let output = egui::TextEdit::multiline(&mut self.export_preview)
+                .font(egui::FontId::monospace(13.5))
+                .background_color(BG_INPUT)
+                .text_color(TEXT)
+                .desired_width(f32::INFINITY)
+                .desired_rows(13)
+                .show(ui);
+            // Constrain height via a wrapping scroll area is handled by
+            // TextEdit's own scrolling when sized; set explicit size:
+            let _ = preview_h;
+            if let Some(range) = output.cursor_range {
+                let chars: Vec<char> = self.export_preview.chars().collect();
+                let (a, b) = (
+                    range.primary.index.min(chars.len()),
+                    range.secondary.index.min(chars.len()),
+                );
+                let (lo, hi) = (a.min(b), a.max(b));
+                self.export_preview_selection = chars[lo..hi].iter().collect();
+            }
+            let selection = self.export_preview_selection.clone();
+            let full = self.export_preview.clone();
+            let mut copy_action: Option<(String, &'static str)> = None;
+            output.response.context_menu(|ui| {
+                ui.set_min_width(200.0);
+                if ui.button("复制全部").clicked() {
+                    copy_action = Some((full.clone(), "全部预览文本"));
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(!selection.is_empty(), egui::Button::new("复制选中"))
+                    .clicked()
+                {
+                    copy_action = Some((selection.clone(), "选中文本"));
+                    ui.close();
+                }
+            });
+            if let Some((text, what)) = copy_action {
+                let ctx = ui.ctx().clone();
+                self.copy_with_toast(&ctx, text, what);
+            }
         });
-        ui.add_space(SP5);
+        ui.add_space(SP3);
         if let Some(banner) = self.monitor_banner.clone() {
             egui::Frame::new()
                 .fill(WARN_BG)
@@ -2785,9 +3774,7 @@ impl RouteForgeApp {
                     ui.set_min_width(ui.available_width() - 28.0);
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(&banner).size(14.0).color(WARN));
-                    });
-                    ui.add_space(SP2);
-                    ui.horizontal(|ui| {
+                        ui.add_space(SP3);
                         if secondary_button(ui, "一键生成新配置", true).clicked() {
                             let entries = self.export_entries();
                             match generate(
@@ -2796,19 +3783,17 @@ impl RouteForgeApp {
                                 &self.export_params(),
                             ) {
                                 Ok(text) => {
-                                    ui.ctx().copy_text(text);
+                                    let ctx = ui.ctx().clone();
+                                    self.copy_with_toast(&ctx, text, "新配置");
                                     self.store.log_export_async(
                                         crate::runtime::utc_now_string(),
                                         self.settings.export_format.key().to_string(),
                                         format!("{} entries (monitor)", entries.len()),
                                     );
-                                    self.status_note =
-                                        "新配置已复制到剪贴板，粘贴到面板/客户端生效".to_string();
                                 }
                                 Err(e) => self.status_note = e,
                             }
                         }
-                        ui.add_space(SP3);
                         if secondary_button(
                             ui,
                             "一键全自动优化",
@@ -2820,44 +3805,45 @@ impl RouteForgeApp {
                         }
                     });
                 });
-            ui.add_space(SP5);
+            ui.add_space(SP3);
         }
         panel(ui, |ui| {
-            section_title(ui, "持续监控");
-            ui.label(
-                RichText::new("应用运行期间按间隔复测当前最优入口，劣化超阈值横幅提醒")
-                    .size(FONT_SMALL)
-                    .color(TEXT_MUTED),
-            );
-            ui.add_space(SP4);
-            changed |= ui
-                .checkbox(
-                    &mut self.settings.monitor_enabled,
-                    RichText::new("启用定时复测").size(FONT_BODY),
-                )
-                .changed();
-            ui.add_space(SP3);
             ui.horizontal(|ui| {
-                form_label(ui, 160.0, "复测间隔（分钟）");
-                changed |= ui
-                    .add(
-                        egui::Slider::new(&mut self.settings.monitor_interval_min, 5..=240)
-                            .text("分钟"),
-                    )
-                    .changed();
+                section_title(ui, "持续监控");
+                ui.add_space(SP3);
+                ui.label(
+                    RichText::new("应用运行期间按间隔复测最优入口，劣化超阈值横幅提醒")
+                        .size(FONT_SMALL)
+                        .color(TEXT_MUTED),
+                );
             });
             ui.add_space(SP3);
             ui.horizontal(|ui| {
-                form_label(ui, 160.0, "劣化阈值（%）");
                 changed |= ui
-                    .add(
-                        egui::Slider::new(&mut self.settings.monitor_threshold_pct, 10..=200)
-                            .text("%"),
+                    .checkbox(
+                        &mut self.settings.monitor_enabled,
+                        RichText::new("定时复测").size(FONT_BODY).color(TEXT),
                     )
                     .changed();
-            });
-            ui.add_space(SP4);
-            ui.horizontal(|ui| {
+                ui.add_space(SP3);
+                form_label(ui, 92.0, "间隔（分钟）");
+                changed |= ui
+                    .add_sized(
+                        [84.0, CTRL_H],
+                        egui::DragValue::new(&mut self.settings.monitor_interval_min)
+                            .range(5..=240),
+                    )
+                    .changed();
+                ui.add_space(SP3);
+                form_label(ui, 92.0, "劣化阈值（%）");
+                changed |= ui
+                    .add_sized(
+                        [84.0, CTRL_H],
+                        egui::DragValue::new(&mut self.settings.monitor_threshold_pct)
+                            .range(10..=200),
+                    )
+                    .changed();
+                ui.add_space(SP3);
                 let idle = self.scan_state == ScanState::Idle;
                 if secondary_button(ui, "立即复测", idle).clicked() {
                     self.start_monitor();
@@ -2872,7 +3858,7 @@ impl RouteForgeApp {
                         Some(at) => {
                             let remain = at.saturating_duration_since(Instant::now());
                             format!(
-                                "下次复测倒计时 {:02}:{:02}",
+                                "下次复测 {:02}:{:02}",
                                 remain.as_secs() / 60,
                                 remain.as_secs() % 60
                             )
@@ -2884,21 +3870,11 @@ impl RouteForgeApp {
             });
             if let Some(task) = &self.task {
                 if task.kind == TaskKind::Monitor {
-                    ui.add_space(SP4);
-                    segmented_progress(ui, &task.phases, task.current);
                     ui.add_space(SP3);
-                    progress_bar(
-                        ui,
-                        task.overall,
-                        &format!(
-                            "监控复测 {:.0}% · {}",
-                            task.overall * 100.0,
-                            task.eta_text()
-                        ),
-                    );
+                    segmented_progress(ui, &task.phases, task.current);
                 }
             }
-            ui.add_space(SP4);
+            ui.add_space(SP3);
             ui.label(
                 RichText::new("监控日志")
                     .size(FONT_BODY)
@@ -2909,25 +3885,30 @@ impl RouteForgeApp {
             if self.monitor_logs.is_empty() {
                 ui.label(RichText::new("暂无监控记录").size(13.5).color(TEXT_FAINT));
             } else {
-                for (at, _kind, detail, degraded) in &self.monitor_logs {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(if *degraded { "劣化" } else { "正常" })
-                                .size(FONT_SMALL)
-                                .strong()
-                                .color(if *degraded { WARN } else { ACCENT }),
-                        );
-                        ui.label(
-                            RichText::new(format!("{at} · {detail}"))
-                                .size(13.0)
-                                .color(TEXT_MUTED),
-                        );
+                egui::ScrollArea::vertical()
+                    .id_salt("monitor_logs")
+                    .max_height(220.0)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for (at, _kind, detail, degraded) in &self.monitor_logs {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(if *degraded { "劣化" } else { "正常" })
+                                        .size(FONT_SMALL)
+                                        .strong()
+                                        .color(if *degraded { WARN } else { ACCENT }),
+                                );
+                                ui.label(
+                                    RichText::new(format!("{at} · {detail}"))
+                                        .size(13.0)
+                                        .color(TEXT_MUTED),
+                                );
+                            });
+                            ui.add_space(SP1);
+                        }
                     });
-                    ui.add_space(SP1);
-                }
             }
         });
-        ui.add_space(SP5);
         if changed {
             self.save_settings();
             self.status_note = "设置已保存到 SQLite".to_string();
@@ -2936,5 +3917,47 @@ impl RouteForgeApp {
             ui.add_space(SP3);
             ui.label(RichText::new(&self.status_note).size(14.0).color(ACCENT));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selection_toggles() {
+        assert_eq!(toggle_selection(None, 3), Some(3));
+        assert_eq!(toggle_selection(Some(3), 3), None);
+        assert_eq!(toggle_selection(Some(3), 5), Some(5));
+    }
+
+    #[test]
+    fn entry_copy_payloads() {
+        let (ip, ipport, edge) = entry_copy_texts("172.64.1.2", 443, Some("NRT"));
+        assert_eq!(ip, "172.64.1.2");
+        assert_eq!(ipport, "172.64.1.2:443");
+        assert_eq!(edge, "172.64.1.2:443#NRT");
+        let (_, _, edge) = entry_copy_texts("172.64.1.2", 8443, None);
+        assert_eq!(edge, "172.64.1.2:8443#CF");
+    }
+
+    #[test]
+    fn combo_summary_contains_both_legs() {
+        let c = Combination {
+            entry_ip: "172.64.1.2".into(),
+            entry_port: 443,
+            colo: Some("NRT".into()),
+            entry_median_ms: 41.0,
+            exit_host: "proxyip.example.net".into(),
+            exit_country: Some("SG".into()),
+            exit_ip: None,
+            est_total_ms: 132.0,
+            score: 88.0,
+            bottleneck: String::new(),
+        };
+        let s = combo_summary_text(&c);
+        assert!(s.contains("172.64.1.2:443"));
+        assert!(s.contains("proxyip.example.net"));
+        assert!(s.contains("132ms"));
     }
 }

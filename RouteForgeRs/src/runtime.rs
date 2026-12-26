@@ -351,7 +351,7 @@ async fn run_entry_scan(
                             ip: candidate.ip.clone(), port: candidate.port,
                             tcp_samples_ms: vec![], sample_errors: vec![],
                             tcp_median_ms: None, tcp_p95_ms: None, jitter_ms: None,
-                            tls_ms: None, download_mbps: None, colo: None,
+                            tls_ms: None, http_ok: false, download_mbps: None, colo: None,
                             score: None, fine_done: false,
                             error: Some("cancelled".to_string()),
                         };
@@ -554,6 +554,8 @@ async fn run_entry_scan(
                 colo: m.colo.clone(),
                 score: m.score,
                 rank: Some(i as i64 + 1),
+                error: m.error.clone(),
+                http_ok: m.http_ok,
                 samples,
             }
         })

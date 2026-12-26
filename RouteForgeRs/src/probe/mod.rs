@@ -29,7 +29,7 @@ pub const FALLBACK_RANGES: &str = "\
 
 const TCP_SAMPLES: usize = 3;
 const TCP_TIMEOUT: Duration = Duration::from_millis(1200);
-const TLS_TIMEOUT: Duration = Duration::from_secs(4);
+const TLS_TIMEOUT: Duration = Duration::from_secs(8);
 const DOWNLOAD_BYTES: usize = 1_000_000;
 const DOWNLOAD_MAX_TIME: Duration = Duration::from_secs(5);
 const SPEED_HOST: &str = "speed.cloudflare.com";
@@ -55,6 +55,12 @@ pub struct EntryMeasurement {
     #[serde(default)]
     pub jitter_ms: Option<f64>,
     pub tls_ms: Option<f64>,
+    /// TLS + HTTP response received from the verification host
+    /// (trace or root path). This is the only "verified" signal:
+    /// TCP/download success does not imply the entry carries traffic
+    /// for the user's domain SNI (field-verified 2026-12-26).
+    #[serde(default)]
+    pub http_ok: bool,
     pub download_mbps: Option<f64>,
     pub colo: Option<String>,
     pub score: Option<f64>,
@@ -76,6 +82,7 @@ impl EntryMeasurement {
             tcp_p95_ms: None,
             jitter_ms: None,
             tls_ms: None,
+            http_ok: false,
             download_mbps: None,
             colo: None,
             score: None,
@@ -84,10 +91,27 @@ impl EntryMeasurement {
         }
     }
 
+    /// Verified = TLS + HTTP response from the verification host.
+    /// TCP or download success alone does NOT count: entry usability
+    /// for a given domain SNI varies per IP (websocket may be reset
+    /// even when TCP/download pass).
+    pub fn verified(&self) -> bool {
+        self.http_ok && self.tls_ms.is_some()
+    }
+
     pub fn recompute_score(&mut self) {
-        self.score = self
-            .tcp_median_ms
-            .map(|m| engine::entry_score(m, self.tls_ms, self.download_mbps));
+        let verified = self.verified();
+        self.score = self.tcp_median_ms.map(|m| {
+            engine::entry_score(
+                m,
+                self.tcp_p95_ms,
+                self.jitter_ms,
+                self.tls_ms,
+                self.download_mbps,
+                verified,
+                self.fine_done,
+            )
+        });
     }
 }
 
@@ -259,16 +283,22 @@ fn connector_with_roots(roots: RootCertStore) -> TlsConnector {
     // cross-compile; post-quantum key exchange is unnecessary for probes.
     #[allow(deprecated)]
     let provider = tokio_rustls::rustls::crypto::ring::default_provider();
-    let config = ClientConfig::builder_with_provider(Arc::new(provider))
+    let mut config = ClientConfig::builder_with_provider(Arc::new(provider))
         .with_safe_default_protocol_versions()
         .expect("ring provider supports default protocol versions")
         .with_root_certificates(roots)
         .with_no_client_auth();
+    // We speak HTTP/1.1 only; advertise it so edges don't pick h2.
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
     TlsConnector::from(Arc::new(config))
 }
 
 fn classify_io_error(stage: &str, e: &std::io::Error) -> String {
     use std::io::ErrorKind::*;
+    let msg = e.to_string().to_ascii_lowercase();
+    if msg.contains("certificate") || msg.contains("cert") && msg.contains("invalid") {
+        return format!("{stage}:cert");
+    }
     let kind = match e.kind() {
         TimedOut => "timeout",
         ConnectionRefused => "refused",
@@ -295,6 +325,30 @@ pub fn parse_http_response(raw: &[u8]) -> Option<(u16, Vec<u8>)> {
     } else {
         Some((status, body.to_vec()))
     }
+}
+
+/// True when a full HTTP response (headers + body per Content-Length
+/// or chunked terminator) has arrived. Edges/workers often keep the
+/// connection alive despite `Connection: close`; waiting for EOF then
+/// times out and used to discard an already-complete trace response
+/// (field report: TLS/colo empty while download worked).
+fn http_response_complete(raw: &[u8]) -> bool {
+    let Some(split) = find_subslice(raw, b"\r\n\r\n") else {
+        return false;
+    };
+    let head = String::from_utf8_lossy(&raw[..split]).to_ascii_lowercase();
+    let body = &raw[split + 4..];
+    if head.contains("transfer-encoding: chunked") {
+        return find_subslice(body, b"\r\n0\r\n\r\n").is_some() || body.starts_with(b"0\r\n\r\n");
+    }
+    for line in head.lines() {
+        if let Some(v) = line.strip_prefix("content-length:") {
+            if let Ok(len) = v.trim().parse::<usize>() {
+                return body.len() >= len;
+            }
+        }
+    }
+    false
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -382,12 +436,22 @@ async fn https_get_via_ip_with(
             Ok(Ok(0)) => break,
             Ok(Ok(n)) => {
                 raw.extend_from_slice(&buf[..n]);
-                if raw.len() > max_body + 65536 {
+                if raw.len() > max_body + 65536 || http_response_complete(&raw) {
                     break;
                 }
             }
-            Ok(Err(e)) => return Err(classify_io_error("http-read", &e)),
-            Err(_) => return Err("http:timeout".to_string()),
+            Ok(Err(e)) => {
+                if parse_http_response(&raw).is_some() {
+                    break; // salvage complete-enough response
+                }
+                return Err(classify_io_error("http-read", &e));
+            }
+            Err(_) => {
+                if parse_http_response(&raw).is_some() {
+                    break; // keep-alive edge: response already arrived
+                }
+                return Err("http:timeout".to_string());
+            }
         }
     }
     let (status, body) =
@@ -512,6 +576,7 @@ pub async fn probe_tcp(candidate: EntryCandidate) -> EntryMeasurement {
         tcp_samples_ms: samples,
         sample_errors: errors,
         tls_ms: None,
+        http_ok: false,
         download_mbps: None,
         colo: None,
         score: None,
@@ -530,17 +595,38 @@ pub async fn probe_fine(mut m: EntryMeasurement, test_host: &str) -> EntryMeasur
     let Ok(ip) = m.ip.parse::<IpAddr>() else {
         return m;
     };
-    match https_get_via_ip(ip, m.port, test_host, "/cdn-cgi/trace", 65536).await {
+    // One retry on timeout/reset: SNI interference is often transient,
+    // and a single failure should not mark a good entry unverified.
+    let mut trace_result = https_get_via_ip(ip, m.port, test_host, "/cdn-cgi/trace", 65536).await;
+    if let Err(e) = &trace_result {
+        if e.contains("timeout") || e.contains("reset") {
+            trace_result = https_get_via_ip(ip, m.port, test_host, "/cdn-cgi/trace", 65536).await;
+        }
+    }
+    match trace_result {
         Ok((200, body, tls_ms)) => {
             m.tls_ms = Some(tls_ms);
+            m.http_ok = true;
             m.colo = parse_trace_colo(&String::from_utf8_lossy(&body));
         }
         Ok((status, _, tls_ms)) => {
+            // Any HTTP response proves TLS+HTTP path works for this SNI.
             m.tls_ms = Some(tls_ms);
+            m.http_ok = true;
             m.error = Some(format!("trace:http-{status}"));
         }
         Err(e) => {
-            m.error = Some(e);
+            // Fallback: GET / on the verification host. Some setups
+            // block /cdn-cgi/trace but serve the root path.
+            match https_get_via_ip(ip, m.port, test_host, "/", 16384).await {
+                Ok((_, _, tls_ms)) => {
+                    m.tls_ms = Some(tls_ms);
+                    m.http_ok = true;
+                }
+                Err(_) => {
+                    m.error = Some(e);
+                }
+            }
         }
     }
     match download_speed(ip, m.port).await {
@@ -728,11 +814,16 @@ mod tests {
                 if i == 0 {
                     assert!(req.contains("/cdn-cgi/trace"));
                     let body = "fl=1\nh=www.cloudflare.com\ncolo=NRT\n";
+                    // Keep-alive on purpose (regression): real edges may
+                    // not close despite Connection: close; the client
+                    // must finish on Content-Length, not wait for EOF.
                     let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
                         body.len()
                     );
                     tls.write_all(resp.as_bytes()).await.unwrap();
+                    tls.flush().await.unwrap();
+                    tokio::time::sleep(Duration::from_millis(300)).await;
                 } else {
                     assert!(req.contains("/__down?bytes="));
                     let body = vec![b'x'; 200_000];
@@ -775,6 +866,20 @@ mod tests {
         .unwrap();
         assert!(mbps > 0.0);
         server.await.unwrap();
+    }
+
+    #[test]
+    fn http_completeness_keep_alive() {
+        assert!(http_response_complete(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello"
+        ));
+        assert!(!http_response_complete(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhel"
+        ));
+        assert!(http_response_complete(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
+        ));
+        assert!(!http_response_complete(b"HTTP/1.1 200 OK\r\n"));
     }
 
     #[test]

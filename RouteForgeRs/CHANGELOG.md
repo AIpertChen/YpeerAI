@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.6.1 — layout, interaction & scoring polish
+
+- Commercial-style top menu bar （扫描/导出/监控/设置/帮助） sharing the
+  same logic as page buttons, incl. about + acceptance-criteria dialogs
+- Data-first layout on every page: scan/exit parameters collapse into a
+  compact toolbar (closed by default, one-line summary), combine
+  progress strip shrinks, export form goes horizontal; tables, cards,
+  preview and logs fill the remaining height at 1280x800 and 1024x640
+- Secondary-button contrast fix (deep fill + light text in all states,
+  readable disabled state); explicit dark text-edit background/text so
+  no white inputs on Windows; checkbox labels full-contrast
+- Mouse interaction in data areas: left-click row/card selection with
+  highlight, right-click context menus (copy IP / IP:port / edgetunnel
+  line, export-this-entry, detail popup; exit and combination menus),
+  copy toast feedback; export preview is drag-selectable (Ctrl+C) with
+  right-click copy-all / copy-selection
+- Entry scoring model fixed: p95/jitter heavily penalized, unverified
+  entries (TLS/trace failed) strongly demoted, verified entries bonused
+  — a 57ms-median/1067ms-p95 unverified entry can no longer rank first
+- Verification host editable in the entry toolbar (use your own
+  edgetunnel domain for /cdn-cgi/trace when www.cloudflare.com SNI is
+  interfered with); TLS timeout widened to 8s with one retry on
+  timeout/reset; failure reasons classified (timeout/reset/cert) and
+  shown in-table instead of a bare dash (schema v5 `error` column);
+  response reading finishes on Content-Length/chunked completeness
+  instead of waiting for connection close (keep-alive edges)
+- Export defaults to verified entries only within a median threshold
+  (default <=130ms); unverified entries are excluded unless explicitly
+  included, then grouped and labelled. Verified means TLS+HTTP probe
+  against the verification host succeeded (trace, root-path fallback;
+  schema v6 `http_ok`) — TCP/download success alone does not count,
+  since per-IP SNI usability varies (websocket resets). Export count
+  presets 10/20/50; fine-probe count adjustable up to 500
+
 ## 0.6.0 — G5 monitoring & history
 
 - Scheduled monitor re-tests of current top entries (interval +

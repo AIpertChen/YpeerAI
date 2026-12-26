@@ -53,16 +53,45 @@ pub fn decimate<T: Clone>(points: &[T], max_points: usize) -> Vec<T> {
     out
 }
 
-/// Entry score 0..=100. Lower latency and higher throughput score higher.
-/// Weights default to an AI-site browsing scenario; tunable later via settings.
-pub fn entry_score(tcp_median_ms: f64, tls_ms: Option<f64>, download_mbps: Option<f64>) -> f64 {
-    // 30ms -> ~100, 130ms -> ~55, 300ms -> ~18 (exponential decay).
+/// Entry score 0..=100 (v0.6.1 model). Median latency is only part of
+/// the story: p95/jitter are heavily penalized (a 57ms median with
+/// 1067ms p95 must not rank first), and entries that failed TLS/trace
+/// verification are strongly demoted while verified entries (TLS ok +
+/// colo known) get a bonus, so usable lines always outrank unverified
+/// ones with a lucky median.
+#[allow(clippy::too_many_arguments)]
+pub fn entry_score(
+    tcp_median_ms: f64,
+    tcp_p95_ms: Option<f64>,
+    jitter_ms: Option<f64>,
+    tls_ms: Option<f64>,
+    download_mbps: Option<f64>,
+    verified: bool,
+    fine_done: bool,
+) -> f64 {
     let latency_part = 100.0 * (-tcp_median_ms / 180.0).exp();
-    let tls_part = tls_ms.map(|t| 100.0 * (-t / 250.0).exp()).unwrap_or(50.0);
+    let p95_part = tcp_p95_ms
+        .map(|p| 100.0 * (-p / 300.0).exp())
+        .unwrap_or(30.0);
+    let tls_part = tls_ms.map(|t| 100.0 * (-t / 250.0).exp()).unwrap_or(0.0);
     let speed_part = download_mbps
         .map(|s| (s / 50.0 * 100.0).min(100.0))
-        .unwrap_or(50.0);
-    (0.55 * latency_part + 0.20 * tls_part + 0.25 * speed_part).clamp(0.0, 100.0)
+        .unwrap_or(0.0);
+    let mut score = 0.35 * latency_part + 0.25 * p95_part + 0.15 * tls_part + 0.10 * speed_part;
+    // Jitter penalty: stddev above ~30ms starts hurting, capped at -20.
+    if let Some(j) = jitter_ms {
+        score -= ((j - 30.0).max(0.0) / 15.0).min(20.0);
+    }
+    if verified {
+        score += 15.0;
+    } else if fine_done {
+        // Fine probe ran and verification failed: likely unusable.
+        score -= 18.0;
+    } else {
+        // Coarse-only, not yet verified.
+        score -= 6.0;
+    }
+    score.clamp(0.0, 100.0)
 }
 
 /// Country preference bonus for exit scoring. SG/JP/KR are preferred for
@@ -312,10 +341,60 @@ mod tests {
 
     #[test]
     fn score_prefers_fast_entries() {
-        let fast = entry_score(35.0, Some(70.0), Some(45.0));
-        let slow = entry_score(193.0, Some(320.0), Some(8.0));
+        let fast = entry_score(
+            35.0,
+            Some(60.0),
+            Some(5.0),
+            Some(70.0),
+            Some(45.0),
+            true,
+            true,
+        );
+        let slow = entry_score(
+            193.0,
+            Some(320.0),
+            Some(40.0),
+            Some(320.0),
+            Some(8.0),
+            true,
+            true,
+        );
         assert!(fast > slow, "fast={fast} slow={slow}");
         assert!((0.0..=100.0).contains(&fast));
         assert!((0.0..=100.0).contains(&slow));
+    }
+
+    #[test]
+    fn score_punishes_huge_p95_and_unverified() {
+        // User field report: median 57ms but p95 1067ms, TLS/trace failed
+        // ranked #1 under the old model. It must now lose badly to a
+        // verified entry even with slow TLS/download.
+        let lucky_unverified =
+            entry_score(57.0, Some(1067.0), Some(580.0), None, None, false, true);
+        let verified_slow = entry_score(
+            80.0,
+            Some(210.0),
+            Some(45.0),
+            Some(1240.0),
+            Some(1.8),
+            true,
+            true,
+        );
+        assert!(
+            verified_slow > lucky_unverified + 20.0,
+            "verified {verified_slow} vs unverified {lucky_unverified}"
+        );
+        // Same median: verified beats unverified, stable beats jittery.
+        let v = entry_score(
+            60.0,
+            Some(90.0),
+            Some(8.0),
+            Some(120.0),
+            Some(20.0),
+            true,
+            true,
+        );
+        let u = entry_score(60.0, Some(90.0), Some(8.0), None, None, false, true);
+        assert!(v > u + 25.0);
     }
 }

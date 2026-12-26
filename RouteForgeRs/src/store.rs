@@ -11,7 +11,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, SyncSender};
 
-pub const SCHEMA_VERSION: i64 = 4;
+pub const SCHEMA_VERSION: i64 = 6;
 const COMMAND_CHANNEL_CAPACITY: usize = 128;
 
 /// Summary of the most recent run, for the status bar / dashboard.
@@ -38,6 +38,10 @@ pub struct EntryResultRow {
     pub colo: Option<String>,
     pub score: Option<f64>,
     pub rank: Option<i64>,
+    /// Fine-probe failure classification (e.g. tls:timeout), if any.
+    pub error: Option<String>,
+    /// TLS+HTTP probe against verification host succeeded.
+    pub http_ok: bool,
     /// (latency_ms, ok, error) per attempted TCP sample.
     pub samples: Vec<(Option<f64>, bool, Option<String>)>,
 }
@@ -641,6 +645,36 @@ impl Db {
                 ",
             )
             .map_err(|e| e.to_string())?;
+            tx.pragma_update(None, "user_version", 4)
+                .map_err(|e| e.to_string())?;
+            tx.commit().map_err(|e| e.to_string())?;
+        }
+        if version < 5 {
+            let tx = self.conn.transaction().map_err(|e| e.to_string())?;
+            // v0.6.1: persist fine-probe failure reason per entry so the
+            // table can show 超时/重置/证书 instead of a bare dash.
+            let has_error: bool = tx
+                .prepare("SELECT error FROM entry_results LIMIT 0")
+                .is_ok();
+            if !has_error {
+                tx.execute_batch("ALTER TABLE entry_results ADD COLUMN error TEXT;")
+                    .map_err(|e| e.to_string())?;
+            }
+            tx.pragma_update(None, "user_version", 5)
+                .map_err(|e| e.to_string())?;
+            tx.commit().map_err(|e| e.to_string())?;
+        }
+        if version < 6 {
+            let tx = self.conn.transaction().map_err(|e| e.to_string())?;
+            let has_col: bool = tx
+                .prepare("SELECT http_ok FROM entry_results LIMIT 0")
+                .is_ok();
+            if !has_col {
+                tx.execute_batch(
+                    "ALTER TABLE entry_results ADD COLUMN http_ok INTEGER NOT NULL DEFAULT 0;",
+                )
+                .map_err(|e| e.to_string())?;
+            }
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)
                 .map_err(|e| e.to_string())?;
             tx.commit().map_err(|e| e.to_string())?;
@@ -746,7 +780,7 @@ impl Db {
             .conn
             .prepare(
                 "SELECT ip, port, tcp_median_ms, tcp_p95_ms, tls_ms, download_mbps,
-                        colo, score, rank
+                        colo, score, rank, error, http_ok
                  FROM entry_results
                  WHERE run_id = (SELECT MAX(id) FROM runs WHERE kind = 'entry')
                  ORDER BY rank IS NULL, rank ASC, score DESC
@@ -765,6 +799,8 @@ impl Db {
                     colo: r.get(6)?,
                     score: r.get(7)?,
                     rank: r.get(8)?,
+                    error: r.get(9)?,
+                    http_ok: r.get::<_, i64>(10)? != 0,
                     samples: Vec::new(),
                 })
             })
@@ -1080,8 +1116,8 @@ impl Db {
             let mut stmt = tx
                 .prepare(
                     "INSERT INTO entry_results
-                     (run_id, ip, port, tcp_median_ms, tcp_p95_ms, tls_ms, download_mbps, colo, score, rank)
-                     VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                     (run_id, ip, port, tcp_median_ms, tcp_p95_ms, tls_ms, download_mbps, colo, score, rank, error, http_ok)
+                     VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 )
                 .map_err(|e| e.to_string())?;
             for row in rows {
@@ -1095,7 +1131,9 @@ impl Db {
                     row.download_mbps,
                     row.colo,
                     row.score,
-                    row.rank
+                    row.rank,
+                    row.error,
+                    i64::from(row.http_ok)
                 ])
                 .map_err(|e| e.to_string())?;
                 let result_id = tx.last_insert_rowid();
@@ -1168,6 +1206,8 @@ mod tests {
                 colo: Some("NRT".into()),
                 score: Some(88.0),
                 rank: Some(1),
+                error: None,
+                http_ok: true,
                 samples: vec![(Some(40.0), true, None), (Some(44.0), true, None)],
             },
             EntryResultRow {
@@ -1180,6 +1220,8 @@ mod tests {
                 colo: Some("SIN".into()),
                 score: Some(75.0),
                 rank: Some(2),
+                error: Some("tls:timeout".into()),
+                http_ok: false,
                 samples: vec![(Some(60.0), true, None)],
             },
         ];
