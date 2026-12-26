@@ -13,7 +13,7 @@ not provide any proxy service.
 
 ## Status
 
-GUI-first development. Current stage **G5 + v0.7.0** (entry + export + exit + combination + monitoring + end-to-end true-connection probe wired; feature-complete): native GUI
+GUI-first development. Current stage **G5 + v0.7.1** (entry + export + exit + combination + monitoring + end-to-end true-connection probe wired; feature-complete): native GUI
 (egui/eframe, no WebView), five pages (Dashboard / Entry Scan / Exit Test /
 Combine / Config & Monitor), dark theme, SQLite-backed settings. Entry
 scanning is real; remaining data areas show clearly labelled sample data
@@ -34,7 +34,7 @@ until their stage wires in:
 
 Exactly two files: one portable executable, delivered with a
 versioned file name (`RouteForgeRs-vX.Y.Z.exe`, e.g.
-`RouteForgeRs-v0.7.0.exe`, so new and old builds can sit side by side
+`RouteForgeRs-v0.7.1.exe`, so new and old builds can sit side by side
 without overwriting each other), plus a `routeforgers.db` (SQLite)
 created next to it on first run and shared by every version in the
 same directory. No installer,
@@ -157,13 +157,13 @@ node measures. Acceptance still uses the measured entry dual gates
 evaluation -> combination with a three-segment progress bar, and the
 dashboard cards show the real best entry/exit/combination.
 
-## End-to-end true-connection probe (v0.7.0)
+## End-to-end true-connection probe (v0.7.1)
 
 On the Combine page the tool acts as the client and measures the
 full route per combination: TCP -> TLS (SNI/Host = your node
 domain) -> WebSocket upgrade -> VLESS handshake (UUID from the
 local settings) -> inner TLS to a target site (default
-`www.google.com:443`), timing first byte (TTFB) and per-stage
+`www.google.com:443`), cold-start TTFB plus steady-state HEAD round trips (ranking metric) and per-stage
 medians. Staged elimination: up to 12 candidate entries are
 screened against the baseline exit (2 samples), then the top 5
 entries run the matrix against every reachable ProxyIP from the

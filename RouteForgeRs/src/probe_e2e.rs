@@ -81,6 +81,21 @@ pub struct E2eCandidate {
     pub proxy_country: Option<String>,
     /// 0 = entry screening (default exit), 1 = entry x ProxyIP matrix.
     pub phase: u8,
+    /// Entry-scan TCP median/p95 that qualified this candidate.
+    #[serde(default)]
+    pub entry_median_ms: Option<f64>,
+    #[serde(default)]
+    pub entry_p95_ms: Option<f64>,
+    /// 0 = verified+dual+WS primary, higher = weaker qualification.
+    /// Primary entries are guaranteed matrix slots when they connect,
+    /// so cold-start noise cannot eliminate a 49ms dual-pass entry
+    /// in favour of a 190ms far-colo entry (v0.7.1 field finding).
+    #[serde(default = "default_priority_tier")]
+    pub priority_tier: u8,
+}
+
+fn default_priority_tier() -> u8 {
+    9
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -103,9 +118,24 @@ pub struct E2eMeasurement {
     pub proxy_country: Option<String>,
     pub phase: u8,
     pub target_host: String,
+    /// Cold-start samples: each builds TCP+TLS+WS+VLESS+inner TLS
+    /// from scratch, so this is connection setup + first byte and
+    /// is NOT comparable to a client's steady-state delay.
     pub samples_ms: Vec<f64>,
     pub median_ms: Option<f64>,
     pub p95_ms: Option<f64>,
+    /// Steady-state samples: repeated HEAD round trips inside the
+    /// already-established tunnel + inner TLS. This is the ranking
+    /// metric, same order of magnitude as V2rayN true-connection
+    /// delay (v0.7.1).
+    #[serde(default)]
+    pub steady_samples_ms: Vec<f64>,
+    #[serde(default)]
+    pub steady_median_ms: Option<f64>,
+    #[serde(default)]
+    pub steady_p95_ms: Option<f64>,
+    #[serde(default)]
+    pub priority_tier: u8,
     pub ok_count: usize,
     pub attempts: usize,
     /// Median stage timings across successful samples (ms).
@@ -130,6 +160,10 @@ impl E2eMeasurement {
             samples_ms: Vec::new(),
             median_ms: None,
             p95_ms: None,
+            steady_samples_ms: Vec::new(),
+            steady_median_ms: None,
+            steady_p95_ms: None,
+            priority_tier: c.priority_tier,
             ok_count: 0,
             attempts,
             tcp_ms: None,
@@ -138,6 +172,20 @@ impl E2eMeasurement {
             inner_ms: None,
             http_status: None,
             error: Some(error),
+        }
+    }
+
+    /// Ranking metric: steady-state median, falling back to cold
+    /// TTFB only for rows restored from pre-v0.7.1 databases.
+    pub fn rank_ms(&self) -> Option<f64> {
+        self.steady_median_ms.or(self.median_ms)
+    }
+
+    /// Dual gates on the steady-state metric (median <=130, p95 <300).
+    pub fn steady_dual_pass(&self) -> bool {
+        match (self.steady_median_ms, self.steady_p95_ms) {
+            (Some(m), Some(p)) => engine::acceptance_pass(m, Some(p)),
+            _ => false,
         }
     }
 
@@ -152,6 +200,7 @@ impl E2eMeasurement {
 
 struct SampleOk {
     total_ms: f64,
+    steady_ms: Vec<f64>,
     tcp_ms: f64,
     tls_ms: f64,
     ws_ms: f64,
@@ -160,6 +209,49 @@ struct SampleOk {
 }
 
 const STAGE_TIMEOUT: Duration = Duration::from_secs(6);
+/// Steady-state HEAD round trips per established tunnel.
+pub const STEADY_ROUNDS: usize = 5;
+
+/// One HEAD request on an established inner TLS stream; returns the
+/// HTTP status once response headers are complete. Leftover bytes
+/// (should not occur for HEAD) are kept in `buf` for the next round.
+async fn head_round_trip<S>(
+    inner: &mut tokio_rustls::client::TlsStream<S>,
+    host: &str,
+    timeout: Duration,
+    buf: &mut Vec<u8>,
+) -> Result<Option<u16>, String>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let http = format!(
+        "HEAD / HTTP/1.1\r\nHost: {host}\r\nUser-Agent: RouteForgeRs\r\nConnection: keep-alive\r\n\r\n"
+    );
+    tokio::time::timeout(timeout, inner.write_all(http.as_bytes()))
+        .await
+        .map_err(|_| "target:timeout".to_string())?
+        .map_err(|e| classify_io_error("target-write", &e))?;
+    loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&buf[..pos]).into_owned();
+            let status = head.split_whitespace().nth(1).and_then(|v| v.parse().ok());
+            buf.drain(..pos + 4);
+            return Ok(status);
+        }
+        if buf.len() > 65536 {
+            return Err("target:bad-response".to_string());
+        }
+        let mut chunk = [0u8; 4096];
+        let n = tokio::time::timeout(timeout, inner.read(&mut chunk))
+            .await
+            .map_err(|_| "target:timeout".to_string())?
+            .map_err(|e| classify_io_error("target", &e))?;
+        if n == 0 {
+            return Err("target:closed".to_string());
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+}
 
 // ---------- WebSocket framing ----------
 
@@ -459,44 +551,37 @@ async fn sample_once(
         }
     };
 
-    let http = format!(
-        "GET / HTTP/1.1\r\nHost: {}\r\nUser-Agent: RouteForgeRs\r\nConnection: close\r\n\r\n",
-        params.target_host
-    );
-    if let Err(e) = tokio::time::timeout(timeout, inner.write_all(http.as_bytes())).await {
-        up.abort();
-        down.abort();
-        let _ = e;
-        return Err("target:timeout".to_string());
-    }
-    // TTFB: first response byte from the target site.
-    let mut first = [0u8; 4096];
-    let n = match tokio::time::timeout(timeout, inner.read(&mut first)).await {
-        Ok(Ok(n)) => n,
-        Ok(Err(e)) => {
-            up.abort();
-            down.abort();
-            return Err(classify_io_error("target", &e));
-        }
-        Err(_) => {
-            up.abort();
-            down.abort();
-            return Err("target:timeout".to_string());
-        }
-    };
-    if n == 0 {
-        up.abort();
-        down.abort();
-        return Err("target:closed".to_string());
-    }
+    // Cold-start TTFB: first HEAD response headers through the
+    // freshly built tunnel. HEAD has no body, so the same inner
+    // TLS connection stays reusable for steady-state round trips.
+    let mut rx_buf: Vec<u8> = Vec::new();
+    let http_status =
+        match head_round_trip(&mut inner, &params.target_host, timeout, &mut rx_buf).await {
+            Ok(code) => code,
+            Err(e) => {
+                up.abort();
+                down.abort();
+                return Err(e);
+            }
+        };
     let total_ms = started.elapsed().as_secs_f64() * 1000.0;
     let inner_ms = inner_started.elapsed().as_secs_f64() * 1000.0;
-    let head = String::from_utf8_lossy(&first[..n]).into_owned();
-    let http_status: Option<u16> = head.split_whitespace().nth(1).and_then(|s| s.parse().ok());
+    // Steady state: repeated HEAD round trips inside the established
+    // tunnel. No TCP/TLS/WS/VLESS setup is repaid, matching what a
+    // client reports as current delay on a live node.
+    let mut steady_ms = Vec::new();
+    for _ in 0..STEADY_ROUNDS {
+        let t = Instant::now();
+        match head_round_trip(&mut inner, &params.target_host, timeout, &mut rx_buf).await {
+            Ok(_) => steady_ms.push(t.elapsed().as_secs_f64() * 1000.0),
+            Err(_) => break,
+        }
+    }
     up.abort();
     down.abort();
     Ok(SampleOk {
         total_ms,
+        steady_ms,
         tcp_ms,
         tls_ms,
         ws_ms,
@@ -523,6 +608,7 @@ async fn probe_e2e_with(
         return E2eMeasurement::failed(&cand, &params.target_host, attempts, "uuid:invalid".into());
     };
     let mut totals = Vec::new();
+    let mut steady = Vec::new();
     let mut tcps = Vec::new();
     let mut tlss = Vec::new();
     let mut wss = Vec::new();
@@ -533,6 +619,7 @@ async fn probe_e2e_with(
         match sample_once(connector, &cand, &params, &uuid, timeout).await {
             Ok(s) => {
                 totals.push(s.total_ms);
+                steady.extend(s.steady_ms);
                 tcps.push(s.tcp_ms);
                 tlss.push(s.tls_ms);
                 wss.push(s.ws_ms);
@@ -560,6 +647,10 @@ async fn probe_e2e_with(
         target_host: params.target_host.clone(),
         median_ms: engine::median(&totals),
         p95_ms: engine::p95(&totals),
+        steady_median_ms: engine::median(&steady),
+        steady_p95_ms: engine::p95(&steady),
+        steady_samples_ms: steady,
+        priority_tier: cand.priority_tier,
         ok_count: totals.len(),
         attempts,
         samples_ms: totals,
@@ -603,9 +694,13 @@ mod tests {
             proxy_country: None,
             phase: 1,
             target_host: "www.google.com".into(),
-            samples_ms: vec![216.0],
-            median_ms: Some(216.0),
-            p95_ms: Some(216.0),
+            samples_ms: vec![1590.0],
+            median_ms: Some(1590.0),
+            p95_ms: Some(1590.0),
+            steady_samples_ms: vec![216.0],
+            steady_median_ms: Some(216.0),
+            steady_p95_ms: Some(216.0),
+            priority_tier: 0,
             ok_count: 1,
             attempts: 1,
             tcp_ms: None,
@@ -791,16 +886,31 @@ mod tests {
                     });
                     // Inner TLS + HTTP target.
                     if let Ok(mut inner) = acceptor.accept(inner_side).await {
-                        let mut buf = [0u8; 4096];
-                        let _ = inner.read(&mut buf).await;
-                        if mode == MockMode::TargetHang {
-                            tokio::time::sleep(Duration::from_secs(3)).await;
-                        } else {
-                            let _ = inner
-                                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
-                                .await;
-                            let _ = inner.flush().await;
-                            tokio::time::sleep(Duration::from_millis(150)).await;
+                        // Answer repeated HEADs on the same connection
+                        // (cold TTFB + steady-state rounds).
+                        let mut pending: Vec<u8> = Vec::new();
+                        loop {
+                            if let Some(pos) = pending.windows(4).position(|w| w == b"\r\n\r\n") {
+                                pending.drain(..pos + 4);
+                                if mode == MockMode::TargetHang {
+                                    tokio::time::sleep(Duration::from_secs(3)).await;
+                                    break;
+                                }
+                                if inner
+                                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\n")
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                                let _ = inner.flush().await;
+                                continue;
+                            }
+                            let mut buf = [0u8; 4096];
+                            match inner.read(&mut buf).await {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => pending.extend_from_slice(&buf[..n]),
+                            }
                         }
                     }
                     down.abort();
@@ -834,6 +944,9 @@ mod tests {
             proxyip,
             proxy_country: Some("SG".to_string()),
             phase: 1,
+            entry_median_ms: Some(49.0),
+            entry_p95_ms: Some(50.0),
+            priority_tier: 0,
         }
     }
 
@@ -850,6 +963,10 @@ mod tests {
         .await;
         assert_eq!(m.ok_count, 2, "error: {:?}", m.error);
         assert!(m.median_ms.is_some());
+        // 2 cold connections x STEADY_ROUNDS steady HEADs each.
+        assert_eq!(m.steady_samples_ms.len(), 2 * STEADY_ROUNDS);
+        assert!(m.steady_median_ms.is_some() && m.steady_p95_ms.is_some());
+        assert_eq!(m.rank_ms(), m.steady_median_ms);
         assert_eq!(m.http_status, Some(200));
         assert!(m.tcp_ms.is_some() && m.ws_ms.is_some() && m.inner_ms.is_some());
         assert_eq!(

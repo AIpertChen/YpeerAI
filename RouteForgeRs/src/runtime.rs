@@ -1091,6 +1091,10 @@ async fn run_e2e(
                             samples_ms: Vec::new(),
                             median_ms: None,
                             p95_ms: None,
+                            steady_samples_ms: Vec::new(),
+                            steady_median_ms: None,
+                            steady_p95_ms: None,
+                            priority_tier: cand.priority_tier,
                             ok_count: 0,
                             attempts: 0,
                             tcp_ms: None,
@@ -1140,8 +1144,9 @@ async fn run_e2e(
     }
 
     fn rank_key(m: &E2eMeasurement) -> (bool, f64) {
-        // Successful first, then fastest median.
-        (m.median_ms.is_none(), m.median_ms.unwrap_or(f64::MAX))
+        // Successful first, then fastest steady-state median
+        // (cold TTFB only as pre-v0.7.1 fallback).
+        (m.rank_ms().is_none(), m.rank_ms().unwrap_or(f64::MAX))
     }
 
     // Phase 0: entry screening on the default exit (2 samples).
@@ -1188,13 +1193,35 @@ async fn run_e2e(
     // so "is direct faster?" is answered by measurement.
     let mut matrix: Vec<E2eMeasurement> = Vec::new();
     if !cancelled {
-        let top: Vec<&E2eMeasurement> = screen
+        // Matrix slots: connected primary entries (verified+dual+WS,
+        // tier 0) are guaranteed in first — screening noise must not
+        // eliminate a 49ms HKG dual-pass entry for a 190ms LAX one —
+        // remaining slots fill by steady-state median.
+        let mut top: Vec<&E2eMeasurement> = Vec::new();
+        for m in screen
             .iter()
-            .filter(|m| m.median_ms.is_some())
-            .take(5)
-            .collect();
+            .filter(|m| m.rank_ms().is_some() && m.priority_tier == 0)
+        {
+            if top.len() < 5 {
+                top.push(m);
+            }
+        }
+        for m in screen.iter().filter(|m| m.rank_ms().is_some()) {
+            if top.len() >= 5 {
+                break;
+            }
+            if !top
+                .iter()
+                .any(|t| t.entry_ip == m.entry_ip && t.entry_port == m.entry_port)
+            {
+                top.push(m);
+            }
+        }
         let mut candidates: Vec<E2eCandidate> = Vec::new();
         for m in &top {
+            let orig = entries
+                .iter()
+                .find(|e| e.entry_ip == m.entry_ip && e.entry_port == m.entry_port);
             candidates.push(E2eCandidate {
                 entry_ip: m.entry_ip.clone(),
                 entry_port: m.entry_port,
@@ -1202,6 +1229,9 @@ async fn run_e2e(
                 proxyip: None,
                 proxy_country: None,
                 phase: 1,
+                entry_median_ms: orig.and_then(|e| e.entry_median_ms),
+                entry_p95_ms: orig.and_then(|e| e.entry_p95_ms),
+                priority_tier: m.priority_tier,
             });
             for (host_port, country) in &proxyips {
                 candidates.push(E2eCandidate {
@@ -1211,6 +1241,9 @@ async fn run_e2e(
                     proxyip: Some(host_port.clone()),
                     proxy_country: country.clone(),
                     phase: 1,
+                    entry_median_ms: orig.and_then(|e| e.entry_median_ms),
+                    entry_p95_ms: orig.and_then(|e| e.entry_p95_ms),
+                    priority_tier: m.priority_tier,
                 });
             }
         }
@@ -1218,7 +1251,7 @@ async fn run_e2e(
             &tx,
             &cancel,
             JobEvent::Note(format!(
-                "端到端组合：Top {} 入口 × {} 个出口（含 Worker直连基线）= {} 组合，每组合 {} 次采样，同口径排名…",
+                "端到端组合：Top {} 入口 × {} 个出口（含 Worker直连基线）= {} 组合，每组合 {} 次冷启动采样+稳态往返，稳态中位数排名…",
                 top.len(),
                 proxyips.len() + 1,
                 candidates.len(),
@@ -1250,13 +1283,13 @@ async fn run_e2e(
                 .unwrap_or(std::cmp::Ordering::Equal)
         })
     });
-    let ok = all.iter().filter(|m| m.median_ms.is_some()).count();
-    let best = all.iter().find(|m| m.phase == 1 && m.median_ms.is_some());
+    let ok = all.iter().filter(|m| m.rank_ms().is_some()).count();
+    let best = all.iter().find(|m| m.phase == 1 && m.rank_ms().is_some());
     let summary = E2eSummary {
         total: all.len(),
         ok,
         elapsed_ms: started.elapsed().as_millis() as u64,
-        best_median_ms: best.and_then(|m| m.median_ms),
+        best_median_ms: best.and_then(|m| m.rank_ms()),
         best_label: best.map(|m| {
             format!(
                 "{}:{}（{}）→ {}",
@@ -1283,6 +1316,8 @@ async fn run_e2e(
             target_host: m.target_host.clone(),
             median_ms: m.median_ms,
             p95_ms: m.p95_ms,
+            steady_median_ms: m.steady_median_ms,
+            steady_p95_ms: m.steady_p95_ms,
             ok_count: m.ok_count as i64,
             attempts: m.attempts as i64,
             tcp_ms: m.tcp_ms,

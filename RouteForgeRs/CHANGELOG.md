@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.7.1 — steady-state e2e metric + candidate tiering (field fix)
+
+- Root cause 1 (metric): every v0.7.0 sample rebuilt TCP+TLS+WS+
+  VLESS+inner TLS from scratch, so "TTFB median" was cold-start
+  setup + first byte (field: best 1590ms, baseline 2060ms) while
+  the same line showed 216ms in V2rayN. Cold TTFB is now kept
+  and labelled only; ranking, dual-gate verdicts, dashboard and
+  the direct-vs-ProxyIP conclusion use steady-state latency:
+  repeated HEAD round trips inside the established tunnel
+  (5 per connection), median/p95, same magnitude as a client's
+  current-delay readout. Schema v9 stores both metrics
+- Root cause 2 (candidates): screening pool was taken in raw
+  score order (score mixes download/TLS) and matrix slots were
+  decided by cold TTFB, so 190ms LAX entries filled the matrix
+  and the 49ms HKG verified+dual entry never advanced.
+  Candidates now sort by qualification tier (verified+dual+WS
+  first), then entry median/p95; connected tier-0 entries are
+  guaranteed matrix slots, remaining slots fill by steady-state
+- Regression tests: dual HKG beats higher-scored slow LAX in
+  candidate selection; mock WS+VLESS server answers repeated
+  HEADs and steady samples aggregate per connection; ranking
+  ignores cold TTFB magnitude
+- Delivered as `RouteForgeRs-v0.7.1.exe` plus a `.zip` (exe
+  downloads were blocked for the user; zip worked)
+
 ## 0.7.0 — end-to-end true-connection probe (entry x exit matrix)
 
 - The tool now acts as the client and measures the full route per

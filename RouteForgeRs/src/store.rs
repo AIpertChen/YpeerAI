@@ -11,7 +11,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, SyncSender};
 
-pub const SCHEMA_VERSION: i64 = 8;
+pub const SCHEMA_VERSION: i64 = 9;
 const COMMAND_CHANNEL_CAPACITY: usize = 128;
 
 /// Summary of the most recent run, for the status bar / dashboard.
@@ -97,6 +97,8 @@ pub struct E2eResultRow {
     pub target_host: String,
     pub median_ms: Option<f64>,
     pub p95_ms: Option<f64>,
+    pub steady_median_ms: Option<f64>,
+    pub steady_p95_ms: Option<f64>,
     pub ok_count: i64,
     pub attempts: i64,
     pub tcp_ms: Option<f64>,
@@ -835,6 +837,24 @@ impl Db {
                 .map_err(|e| e.to_string())?;
             result?;
         }
+        if version < 9 {
+            // v0.7.1: steady-state e2e metric columns.
+            let has_col: bool = self
+                .conn
+                .prepare("SELECT steady_median_ms FROM e2e_results LIMIT 0")
+                .is_ok();
+            if !has_col {
+                self.conn
+                    .execute_batch(
+                        "ALTER TABLE e2e_results ADD COLUMN steady_median_ms REAL;
+                         ALTER TABLE e2e_results ADD COLUMN steady_p95_ms REAL;",
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
+            self.conn
+                .pragma_update(None, "user_version", SCHEMA_VERSION)
+                .map_err(|e| e.to_string())?;
+        }
         Ok(())
     }
 
@@ -1206,10 +1226,11 @@ impl Db {
             tx.execute(
                 "INSERT INTO e2e_results
                  (run_id, entry_ip, entry_port, colo, proxyip, proxy_country, phase,
-                  target_host, median_ms, p95_ms, ok_count, attempts, tcp_ms, tls_ms,
+                  target_host, median_ms, p95_ms, steady_median_ms, steady_p95_ms,
+                  ok_count, attempts, tcp_ms, tls_ms,
                   ws_ms, inner_ms, http_status, error, rank)
                  VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
-                        ?15, ?16, ?17, ?18, ?19)",
+                        ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
                 params![
                     run_id,
                     row.entry_ip,
@@ -1221,6 +1242,8 @@ impl Db {
                     row.target_host,
                     row.median_ms,
                     row.p95_ms,
+                    row.steady_median_ms,
+                    row.steady_p95_ms,
                     row.ok_count,
                     row.attempts,
                     row.tcp_ms,
@@ -1243,7 +1266,8 @@ impl Db {
             .conn
             .prepare(
                 "SELECT entry_ip, entry_port, colo, proxyip, proxy_country, phase,
-                        target_host, median_ms, p95_ms, ok_count, attempts, tcp_ms,
+                        target_host, median_ms, p95_ms, steady_median_ms, steady_p95_ms,
+                        ok_count, attempts, tcp_ms,
                         tls_ms, ws_ms, inner_ms, http_status, error, rank
                  FROM e2e_results
                  WHERE run_id = (SELECT MAX(id) FROM runs WHERE kind = 'e2e')
@@ -1262,15 +1286,17 @@ impl Db {
                     target_host: r.get(6)?,
                     median_ms: r.get(7)?,
                     p95_ms: r.get(8)?,
-                    ok_count: r.get(9)?,
-                    attempts: r.get(10)?,
-                    tcp_ms: r.get(11)?,
-                    tls_ms: r.get(12)?,
-                    ws_ms: r.get(13)?,
-                    inner_ms: r.get(14)?,
-                    http_status: r.get(15)?,
-                    error: r.get(16)?,
-                    rank: r.get(17)?,
+                    steady_median_ms: r.get(9)?,
+                    steady_p95_ms: r.get(10)?,
+                    ok_count: r.get(11)?,
+                    attempts: r.get(12)?,
+                    tcp_ms: r.get(13)?,
+                    tls_ms: r.get(14)?,
+                    ws_ms: r.get(15)?,
+                    inner_ms: r.get(16)?,
+                    http_status: r.get(17)?,
+                    error: r.get(18)?,
+                    rank: r.get(19)?,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -1444,7 +1470,9 @@ mod tests {
             proxy_country: Some("SG".into()),
             phase: 1,
             target_host: "www.google.com".into(),
-            median_ms: Some(216.0),
+            median_ms: Some(1590.0),
+            steady_median_ms: Some(216.0),
+            steady_p95_ms: Some(240.0),
             p95_ms: Some(240.0),
             ok_count: 3,
             attempts: 3,
@@ -1467,7 +1495,8 @@ mod tests {
         .unwrap();
         let rows = db.latest_e2e_results(10).unwrap();
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].median_ms, Some(216.0));
+        assert_eq!(rows[0].median_ms, Some(1590.0));
+        assert_eq!(rows[0].steady_median_ms, Some(216.0));
         assert_eq!(rows[0].proxy_country.as_deref(), Some("SG"));
     }
 

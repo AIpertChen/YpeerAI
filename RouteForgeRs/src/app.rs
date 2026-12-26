@@ -597,6 +597,10 @@ impl RouteForgeApp {
                 samples_ms: Vec::new(),
                 median_ms: r.median_ms,
                 p95_ms: r.p95_ms,
+                steady_samples_ms: Vec::new(),
+                steady_median_ms: r.steady_median_ms,
+                steady_p95_ms: r.steady_p95_ms,
+                priority_tier: 9,
                 ok_count: r.ok_count.max(0) as usize,
                 attempts: r.attempts.max(0) as usize,
                 tcp_ms: r.tcp_ms,
@@ -951,20 +955,20 @@ impl RouteForgeApp {
                     e2e_dirty = true;
                 }
                 Ok(JobEvent::E2eFinished(summary)) => {
-                    let baseline = self.best_e2e_baseline().and_then(|m| m.median_ms);
-                    let best_proxy = self.best_e2e_proxyip().and_then(|m| m.median_ms);
+                    let baseline = self.best_e2e_baseline().and_then(|m| m.rank_ms());
+                    let best_proxy = self.best_e2e_proxyip().and_then(|m| m.rank_ms());
                     let verdict = match (baseline, best_proxy) {
                         (Some(b), Some(px)) if b <= px => format!(
-                            "Worker直连基线最优 {b:.0}ms ≤ ProxyIP 最优 {px:.0}ms：本轮直连不慢于指定 ProxyIP"
+                            "Worker直连基线稳态最优 {b:.0}ms ≤ ProxyIP 稳态最优 {px:.0}ms：本轮直连不慢于指定 ProxyIP"
                         ),
                         (Some(b), Some(px)) => format!(
-                            "ProxyIP 最优 {px:.0}ms < Worker直连基线 {b:.0}ms：本轮指定 ProxyIP 更快"
+                            "ProxyIP 稳态最优 {px:.0}ms < Worker直连基线 {b:.0}ms：本轮指定 ProxyIP 更快"
                         ),
                         (Some(b), None) => {
-                            format!("Worker直连基线最优 {b:.0}ms（本轮无可用 ProxyIP 组合对比）")
+                            format!("Worker直连基线稳态最优 {b:.0}ms（本轮无可用 ProxyIP 组合对比）")
                         }
                         (None, Some(px)) => {
-                            format!("ProxyIP 最优 {px:.0}ms（Worker直连基线本轮未通）")
+                            format!("ProxyIP 稳态最优 {px:.0}ms（Worker直连基线本轮未通）")
                         }
                         (None, None) => "本轮无可用端到端组合".to_string(),
                     };
@@ -1187,11 +1191,11 @@ impl RouteForgeApp {
     fn best_e2e(&self) -> Option<&E2eMeasurement> {
         self.e2e_rows
             .iter()
-            .filter(|m| m.phase == 1 && m.median_ms.is_some())
+            .filter(|m| m.phase == 1 && m.rank_ms().is_some())
             .min_by(|a, b| {
-                a.median_ms
+                a.rank_ms()
                     .unwrap_or(f64::MAX)
-                    .partial_cmp(&b.median_ms.unwrap_or(f64::MAX))
+                    .partial_cmp(&b.rank_ms().unwrap_or(f64::MAX))
                     .unwrap_or(std::cmp::Ordering::Equal)
             })
     }
@@ -1200,11 +1204,11 @@ impl RouteForgeApp {
     fn best_e2e_baseline(&self) -> Option<&E2eMeasurement> {
         self.e2e_rows
             .iter()
-            .filter(|m| m.phase == 1 && m.proxyip.is_none() && m.median_ms.is_some())
+            .filter(|m| m.phase == 1 && m.proxyip.is_none() && m.rank_ms().is_some())
             .min_by(|a, b| {
-                a.median_ms
+                a.rank_ms()
                     .unwrap_or(f64::MAX)
-                    .partial_cmp(&b.median_ms.unwrap_or(f64::MAX))
+                    .partial_cmp(&b.rank_ms().unwrap_or(f64::MAX))
                     .unwrap_or(std::cmp::Ordering::Equal)
             })
     }
@@ -1213,11 +1217,11 @@ impl RouteForgeApp {
     fn best_e2e_proxyip(&self) -> Option<&E2eMeasurement> {
         self.e2e_rows
             .iter()
-            .filter(|m| m.phase == 1 && m.proxyip.is_some() && m.median_ms.is_some())
+            .filter(|m| m.phase == 1 && m.proxyip.is_some() && m.rank_ms().is_some())
             .min_by(|a, b| {
-                a.median_ms
+                a.rank_ms()
                     .unwrap_or(f64::MAX)
-                    .partial_cmp(&b.median_ms.unwrap_or(f64::MAX))
+                    .partial_cmp(&b.rank_ms().unwrap_or(f64::MAX))
                     .unwrap_or(std::cmp::Ordering::Equal)
             })
     }
@@ -1250,24 +1254,10 @@ impl RouteForgeApp {
             self.status_note = "后台运行时不可用，无法实测".to_string();
             return;
         };
-        // Candidate entries: verified first (score order), else best
-        // measured; cap 12 for the screening phase.
-        let has_verified = self.entry_rows.iter().any(|m| m.verified());
-        let entries: Vec<E2eCandidate> = self
-            .entry_rows
-            .iter()
-            .filter(|m| m.tcp_median_ms.is_some())
-            .filter(|m| !has_verified || m.verified())
-            .take(12)
-            .map(|m| E2eCandidate {
-                entry_ip: m.ip.clone(),
-                entry_port: m.port,
-                colo: m.colo.clone(),
-                proxyip: None,
-                proxy_country: None,
-                phase: 0,
-            })
-            .collect();
+        // Candidate entries (v0.7.1): explicit qualification tiers,
+        // NOT raw score order — score mixes download/TLS and let
+        // 190ms LAX entries crowd out 49ms HKG dual-pass entries.
+        let entries = select_e2e_candidates(&self.entry_rows, 12);
         if entries.is_empty() {
             self.status_note = "没有可用入口候选：先重新扫描入口".to_string();
             return;
@@ -1637,17 +1627,86 @@ impl RouteForgeApp {
 fn sort_e2e_rows(rows: &mut [E2eMeasurement]) {
     rows.sort_by(|a, b| {
         b.phase.cmp(&a.phase).then_with(|| {
-            a.median_ms
+            a.rank_ms()
                 .is_none()
-                .cmp(&b.median_ms.is_none())
+                .cmp(&b.rank_ms().is_none())
                 .then_with(|| {
-                    a.median_ms
+                    a.rank_ms()
                         .unwrap_or(f64::MAX)
-                        .partial_cmp(&b.median_ms.unwrap_or(f64::MAX))
+                        .partial_cmp(&b.rank_ms().unwrap_or(f64::MAX))
                         .unwrap_or(std::cmp::Ordering::Equal)
                 })
         })
     });
+}
+
+/// Qualification tier for end-to-end candidates (lower = stronger).
+fn e2e_priority_tier(m: &crate::probe::EntryMeasurement, any_ws_ok: bool) -> u8 {
+    if m.export_primary(any_ws_ok) {
+        0
+    } else if m.verified() && m.acceptance_pass() {
+        1
+    } else if m.verified() && m.ws_ok == Some(true) {
+        2
+    } else if m.verified() {
+        3
+    } else if m.acceptance_pass() {
+        4
+    } else {
+        5
+    }
+}
+
+/// Pick screening candidates: tier first, then entry TCP median,
+/// p95, score. A verified+dual 49ms entry therefore always enters
+/// the pool ahead of a verified 190ms far-colo entry (v0.7.1).
+fn select_e2e_candidates(
+    rows: &[crate::probe::EntryMeasurement],
+    limit: usize,
+) -> Vec<E2eCandidate> {
+    let has_verified = rows.iter().any(|m| m.verified());
+    let any_ws_ok = rows.iter().any(|m| m.ws_ok == Some(true));
+    let mut pool: Vec<&crate::probe::EntryMeasurement> = rows
+        .iter()
+        .filter(|m| m.tcp_median_ms.is_some())
+        .filter(|m| !has_verified || m.verified())
+        .collect();
+    pool.sort_by(|a, b| {
+        e2e_priority_tier(a, any_ws_ok)
+            .cmp(&e2e_priority_tier(b, any_ws_ok))
+            .then_with(|| {
+                a.tcp_median_ms
+                    .unwrap_or(f64::MAX)
+                    .partial_cmp(&b.tcp_median_ms.unwrap_or(f64::MAX))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| {
+                a.tcp_p95_ms
+                    .unwrap_or(f64::MAX)
+                    .partial_cmp(&b.tcp_p95_ms.unwrap_or(f64::MAX))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| {
+                b.score
+                    .unwrap_or(f64::MIN)
+                    .partial_cmp(&a.score.unwrap_or(f64::MIN))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+    });
+    pool.into_iter()
+        .take(limit)
+        .map(|m| E2eCandidate {
+            entry_ip: m.ip.clone(),
+            entry_port: m.port,
+            colo: m.colo.clone(),
+            proxyip: None,
+            proxy_country: None,
+            phase: 0,
+            entry_median_ms: m.tcp_median_ms,
+            entry_p95_ms: m.tcp_p95_ms,
+            priority_tier: e2e_priority_tier(m, any_ws_ok),
+        })
+        .collect()
 }
 
 /// Design-system visuals. Built once and installed for BOTH egui themes:
@@ -3016,8 +3075,8 @@ impl RouteForgeApp {
             match &best_e2e {
                 Some(m) => stat_card(
                     &mut cols[2],
-                    "端到端最优（实测）",
-                    &format!("{:.0} ms", m.median_ms.unwrap_or(0.0)),
+                    "端到端最优（稳态实测）",
+                    &format!("{:.0} ms", m.rank_ms().unwrap_or(0.0)),
                     &format!(
                         "{}（{}）→ {} · p95 {}",
                         m.entry_ip,
@@ -3052,7 +3111,7 @@ impl RouteForgeApp {
             }
             match (&best_baseline, &best_proxy) {
                 (Some(b), Some(px)) => {
-                    let (bm, pm) = (b.median_ms.unwrap_or(0.0), px.median_ms.unwrap_or(0.0));
+                    let (bm, pm) = (b.rank_ms().unwrap_or(0.0), px.rank_ms().unwrap_or(0.0));
                     stat_card(
                         &mut cols[3],
                         "直连基线 vs ProxyIP（实测）",
@@ -3068,7 +3127,7 @@ impl RouteForgeApp {
                 (Some(b), None) => stat_card(
                     &mut cols[3],
                     "直连基线（实测）",
-                    &format!("{:.0} ms", b.median_ms.unwrap_or(0.0)),
+                    &format!("{:.0} ms", b.rank_ms().unwrap_or(0.0)),
                     "本轮无可用 ProxyIP 组合对比",
                     ACCENT2,
                 ),
@@ -4079,8 +4138,7 @@ impl RouteForgeApp {
                 section_title(ui, "端到端实测组合（真连）");
                 ui.add_space(SP3);
                 let meta = if self.e2e_rows.is_empty() {
-                    "工具自己当客户端真连：入口 IP → TLS/WS → VLESS → 出口 → 目标站，测首字节"
-                        .to_string()
+                    "工具自己当客户端真连：稳态往返排名，冷启动 TTFB 仅标注".to_string()
                 } else {
                     self.e2e_meta.clone()
                 };
@@ -4089,7 +4147,7 @@ impl RouteForgeApp {
             ui.add_space(SP2);
             ui.label(
                 RichText::new(
-                    "每组合真连测 TTFB 中位数/p95 排名。出口用 WS 路径 /proxyip=<host:port> 按连接指定（部署版本是否支持以实测为准）；                     「Worker直连基线（不指定ProxyIP）」路径为 /，走 Worker 后台当前出口——后台未设 PROXYIP 时即 Worker 直连，设了则是后台出口。                     基线与各 ProxyIP 同表同口径排名，直连是否更快用实测回答。UUID 用导出页已存本机库的，不上传。",
+                    "排名看稳态延迟：隧道建好后在同一连接内连续发 HEAD 往返，中位数/p95 与 V2rayN 当前延迟同量级；冷启动 TTFB 含 TCP+TLS+WS+VLESS+内层TLS 全部建连，只标注不排名。双达标按稳态判（中位≤130 且 p95<300）。出口用 WS 路径 /proxyip=<host:port> 按连接指定（部署版本是否支持以实测为准）；                     「Worker直连基线（不指定ProxyIP）」路径为 /，走 Worker 后台当前出口——后台未设 PROXYIP 时即 Worker 直连，设了则是后台出口。                     基线与各 ProxyIP 同表同口径排名，直连是否更快用实测回答。UUID 用导出页已存本机库的，不上传。",
                 )
                 .size(13.5)
                 .color(TEXT_MUTED),
@@ -4200,12 +4258,29 @@ impl RouteForgeApp {
                         ui,
                         92.0,
                         Align::Max,
-                        "TTFB 中位",
+                        "稳态中位",
                         TEXT_FAINT,
                         FONT_SMALL,
                         true,
                     );
-                    cell(ui, 80.0, Align::Max, "p95", TEXT_FAINT, FONT_SMALL, true);
+                    cell(
+                        ui,
+                        80.0,
+                        Align::Max,
+                        "稳态p95",
+                        TEXT_FAINT,
+                        FONT_SMALL,
+                        true,
+                    );
+                    cell(
+                        ui,
+                        92.0,
+                        Align::Max,
+                        "冷启动TTFB",
+                        TEXT_FAINT,
+                        FONT_SMALL,
+                        true,
+                    );
                     cell(
                         ui,
                         64.0,
@@ -4278,7 +4353,7 @@ impl RouteForgeApp {
                                     ui,
                                     92.0,
                                     Align::Max,
-                                    &m.median_ms
+                                    &m.steady_median_ms
                                         .map(|v| format!("{v:.0}ms"))
                                         .unwrap_or_else(|| "—".to_string()),
                                     row_color,
@@ -4289,10 +4364,21 @@ impl RouteForgeApp {
                                     ui,
                                     80.0,
                                     Align::Max,
-                                    &m.p95_ms
+                                    &m.steady_p95_ms
                                         .map(|v| format!("{v:.0}ms"))
                                         .unwrap_or_else(|| "—".to_string()),
                                     row_color,
+                                    FONT_TABLE,
+                                    false,
+                                );
+                                cell(
+                                    ui,
+                                    92.0,
+                                    Align::Max,
+                                    &m.median_ms
+                                        .map(|v| format!("{v:.0}ms"))
+                                        .unwrap_or_else(|| "—".to_string()),
+                                    TEXT_MUTED,
                                     FONT_TABLE,
                                     false,
                                 );
@@ -4330,6 +4416,9 @@ impl RouteForgeApp {
                                     Align::Min,
                                     &match (&m.error, m.http_status) {
                                         (Some(e), _) => e.clone(),
+                                        (None, Some(code)) if m.steady_dual_pass() => {
+                                            format!("HTTP {code} · 稳态双达标")
+                                        }
                                         (None, Some(code)) => format!("HTTP {code}"),
                                         (None, None) => "ok".to_string(),
                                     },
@@ -4338,7 +4427,7 @@ impl RouteForgeApp {
                                     false,
                                 );
                                 if m.phase == 1
-                                    && m.median_ms.is_some()
+                                    && m.rank_ms().is_some()
                                     && ui.button("用此组合导出").clicked()
                                 {
                                     export_index = Some(i);
@@ -5204,7 +5293,11 @@ mod tests {
             phase,
             target_host: DEFAULT_E2E_TARGET.into(),
             samples_ms: Vec::new(),
-            median_ms: median,
+            median_ms: median.map(|v| v + 1300.0),
+            steady_samples_ms: Vec::new(),
+            steady_median_ms: median,
+            steady_p95_ms: median,
+            priority_tier: 9,
             p95_ms: median,
             ok_count: usize::from(median.is_some()),
             attempts: 1,
@@ -5223,10 +5316,46 @@ mod tests {
         ];
         sort_e2e_rows(&mut rows);
         assert_eq!(rows[0].proxyip, None, "faster baseline ranks first");
-        assert_eq!(rows[0].median_ms, Some(180.0));
-        assert_eq!(rows[1].median_ms, Some(216.0));
-        assert!(rows[2].median_ms.is_none(), "failed matrix row next");
+        // Ranking is by steady-state median; cold TTFB (+1300 here)
+        // must not influence order.
+        assert_eq!(rows[0].steady_median_ms, Some(180.0));
+        assert_eq!(rows[1].steady_median_ms, Some(216.0));
+        assert!(rows[2].steady_median_ms.is_none(), "failed matrix row next");
         assert_eq!(rows[3].phase, 0, "screening row last");
+    }
+
+    #[test]
+    fn e2e_candidates_prefer_dual_hkg_over_slow_lax() {
+        // Regression v0.7.1 field report: matrix was all 190ms LAX
+        // entries; the 49ms HKG verified+dual entry never advanced.
+        let mk = |ip: &str, colo: &str, median: f64, p95: f64, score: f64| EntryMeasurement {
+            ip: ip.into(),
+            port: 443,
+            tcp_samples_ms: vec![median],
+            sample_errors: vec![None],
+            tcp_median_ms: Some(median),
+            tcp_p95_ms: Some(p95),
+            jitter_ms: Some(1.0),
+            tls_ms: Some(120.0),
+            http_ok: true,
+            ws_ok: Some(true),
+            ws_error: None,
+            download_mbps: Some(10.0),
+            colo: Some(colo.into()),
+            score: Some(score),
+            fine_done: true,
+            alt_port_used: false,
+            error: None,
+        };
+        // LAX rows carry a higher raw score (download/TLS) on purpose.
+        let mut rows: Vec<_> = (0..12)
+            .map(|i| mk(&format!("192.0.2.{}", i + 1), "LAX", 190.0, 260.0, 99.0))
+            .collect();
+        rows.push(mk("198.51.100.1", "HKG", 49.0, 50.0, 60.0));
+        let picked = select_e2e_candidates(&rows, 12);
+        assert_eq!(picked[0].entry_ip, "198.51.100.1");
+        assert_eq!(picked[0].priority_tier, 0);
+        assert!(picked.iter().any(|c| c.colo.as_deref() == Some("HKG")));
     }
 
     #[test]
