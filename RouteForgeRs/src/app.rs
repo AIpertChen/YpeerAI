@@ -1103,6 +1103,21 @@ impl RouteForgeApp {
         if self.showing_sample {
             return Vec::new();
         }
+        // Preselected entry (right-click "用此入口导出") is an explicit
+        // user choice: export exactly that row even when it fails the
+        // primary-group gates (verified + dual + WS). Field bug
+        // v0.6.6: a dual-pass but unverified/WS-unknown preselected
+        // entry was filtered out of both groups and the page wrongly
+        // reported "暂无入口结果" right after a successful scan.
+        if let Some(ip) = &self.export_only_ip {
+            return if primary {
+                preselected_export_entry(&self.entry_rows, ip)
+                    .into_iter()
+                    .collect()
+            } else {
+                Vec::new()
+            };
+        }
         let any_ws_ok = self.entry_rows.iter().any(|m| m.ws_ok == Some(true));
         let mut rows: Vec<&EntryMeasurement> = self
             .entry_rows
@@ -1154,6 +1169,13 @@ impl RouteForgeApp {
     /// Grouped export text shared by config page and top menu.
     fn build_export_text(&self) -> Result<String, String> {
         let entries = self.export_entries();
+        if entries.is_empty() {
+            if let Some(ip) = &self.export_only_ip {
+                return Err(format!(
+                    "预选入口 {ip} 不在最近扫描结果中：重新扫描，或清除预选后按默认组导出"
+                ));
+            }
+        }
         let unverified = self.export_unverified_entries();
         generate(self.settings.export_format, &entries, &self.export_params()).map(|text| {
             if unverified.is_empty() {
@@ -1780,6 +1802,18 @@ fn entry_row_strings(rank: usize, m: &EntryMeasurement) -> [String; 9] {
 }
 
 /// Left-click selection toggle: click selected row again to clear.
+/// Resolve a preselected entry IP against the latest scan rows
+/// (in-memory; restored from SQLite on startup). No primary-group
+/// filtering: the user explicitly picked this entry.
+fn preselected_export_entry(rows: &[EntryMeasurement], ip: &str) -> Option<ExportEntry> {
+    rows.iter().find(|m| m.ip == ip).map(|m| ExportEntry {
+        ip: m.ip.clone(),
+        port: m.port,
+        colo: m.colo.clone(),
+        tcp_median_ms: m.tcp_median_ms,
+    })
+}
+
 fn toggle_selection(current: Option<usize>, clicked: usize) -> Option<usize> {
     if current == Some(clicked) {
         None
@@ -3991,6 +4025,22 @@ impl RouteForgeApp {
                 ui.add_space(SP3);
                 ui.label(
                     RichText::new(match &generated {
+                        Ok(_) if self.export_only_ip.is_some() => {
+                            let any_ws_ok =
+                                self.entry_rows.iter().any(|m| m.ws_ok == Some(true));
+                            let primary = self
+                                .entry_rows
+                                .iter()
+                                .find(|m| Some(&m.ip) == self.export_only_ip.as_ref())
+                                .is_some_and(|m| m.export_primary(any_ws_ok));
+                            if primary {
+                                "预览：预选入口 1 个（已验证且双达标）· 拖选 + Ctrl+C，或右键复制"
+                                    .to_string()
+                            } else {
+                                "预览：预选入口 1 个（未通过已验证/WS 门控，按你的选择导出，可能连不上）· 拖选 + Ctrl+C，或右键复制"
+                                    .to_string()
+                            }
+                        }
                         Ok(_) => format!(
                             "预览：已验证且双达标 {} 个{} · 拖选 + Ctrl+C，或右键复制",
                             entries.len(),
@@ -4226,6 +4276,40 @@ mod tests {
         assert_eq!(toggle_selection(None, 3), Some(3));
         assert_eq!(toggle_selection(Some(3), 3), None);
         assert_eq!(toggle_selection(Some(3), 5), Some(5));
+    }
+
+    #[test]
+    fn preselected_entry_bypasses_primary_gates() {
+        // Regression v0.6.6 field bug: dual-pass (53/54ms) but
+        // unverified (http_ok=false, colo unknown) preselected entry
+        // was filtered out of both export groups -> "暂无入口结果".
+        let row = EntryMeasurement {
+            ip: "172.64.52.246".into(),
+            port: 443,
+            tcp_samples_ms: vec![53.0],
+            sample_errors: vec![None],
+            tcp_median_ms: Some(53.0),
+            tcp_p95_ms: Some(54.0),
+            jitter_ms: Some(1.0),
+            tls_ms: Some(479.0),
+            http_ok: false,
+            ws_ok: None,
+            ws_error: None,
+            download_mbps: Some(0.2),
+            colo: None,
+            score: Some(60.0),
+            fine_done: true,
+            alt_port_used: false,
+            error: Some("trace:http".into()),
+        };
+        assert!(!row.export_primary(true));
+        let e = preselected_export_entry(std::slice::from_ref(&row), "172.64.52.246")
+            .expect("preselected row must resolve");
+        assert_eq!(e.ip, "172.64.52.246");
+        assert_eq!(e.port, 443);
+        assert_eq!(e.tcp_median_ms, Some(53.0));
+        // Missing IP resolves to None (accurate error upstream).
+        assert!(preselected_export_entry(&[row], "104.0.0.1").is_none());
     }
 
     #[test]

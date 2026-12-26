@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.6.7 — preselected entry export fix (field bug)
+
+- Right-click "export this entry" now exports exactly the
+  preselected row even when it fails the primary-group gates
+  (verified + dual acceptance + websocket). Previously a
+  dual-pass but unverified/WS-unknown preselected entry was
+  filtered out of both export groups and the export page wrongly
+  reported "no entry results" right after a successful scan
+- The preview line flags when a preselected entry did not pass
+  the verified/WS gates ("exported by your choice, may not
+  connect"); a preselected IP missing from the latest scan now
+  gets an accurate message instead of the generic one
+
 ## 0.6.6 — executable renamed to camel case
 
 - The delivered Windows executable is now `RouteForgeRs.exe`
