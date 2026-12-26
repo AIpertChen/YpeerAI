@@ -15,6 +15,7 @@ mod fonts;
 #[allow(dead_code)] // ico_bytes/png_bytes are used by build.rs via the same file
 mod icon;
 mod probe;
+mod probe_exit;
 mod runtime;
 mod store;
 
@@ -26,6 +27,8 @@ struct Args {
     size: [f32; 2],
     /// Headless entry scan: Some(candidate_count) runs without GUI.
     scan_entry: Option<usize>,
+    /// Start a job on launch (entry|exit|optimize): automation/screenshots.
+    autostart: Option<String>,
     network_label: String,
 }
 
@@ -34,6 +37,7 @@ fn parse_args() -> Args {
     let mut page = app::Page::Dashboard;
     let mut size = [1280.0f32, 800.0f32];
     let mut scan_entry: Option<usize> = None;
+    let mut autostart: Option<String> = None;
     let mut network_label = String::new();
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -59,6 +63,9 @@ fn parse_args() -> Args {
             }
             "--scan-entry" => {
                 scan_entry = Some(args.next().and_then(|v| v.parse().ok()).unwrap_or(2000));
+            }
+            "--autostart" => {
+                autostart = args.next();
             }
             "--network" => {
                 if let Some(v) = args.next() {
@@ -86,13 +93,19 @@ fn parse_args() -> Args {
         page,
         size,
         scan_entry,
+        autostart,
         network_label,
     }
 }
 
 fn main() -> eframe::Result<()> {
     let args = parse_args();
-    let (db_path, start_page, window_size) = (args.db.clone(), args.page, args.size);
+    let (db_path, start_page, window_size, autostart) = (
+        args.db.clone(),
+        args.page,
+        args.size,
+        args.autostart.clone(),
+    );
     let store = store::DbHandle::open(&db_path).unwrap_or_else(|e| {
         eprintln!(
             "[routeforgers] cannot open database {}: {e}",
@@ -120,7 +133,9 @@ fn main() -> eframe::Result<()> {
         Box::new(move |cc| {
             fonts::install_cjk_font(&cc.egui_ctx);
             app::apply_theme(&cc.egui_ctx);
-            Ok(Box::new(app::RouteForgeApp::new(store, start_page)))
+            Ok(Box::new(app::RouteForgeApp::new(
+                store, start_page, autostart,
+            )))
         }),
     )
 }

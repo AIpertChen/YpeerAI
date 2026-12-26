@@ -48,10 +48,12 @@ Rust desktop tool (egui, single portable exe + SQLite) that finds the
 best Cloudflare **entry x exit** combination for a free backup line:
 entry IP scanning with colo detection, exit ProxyIP evaluation,
 combination ranking, config export and scheduled re-checks. It sells
-line diagnosis/optimization, not nodes. GUI-first; entry scan (G1)
-landed, export/exit/combination/monitor stages in progress. The app
-icon is generated from Rust code at build time, so the repo is
-text-only.
+line diagnosis/optimization, not nodes. GUI-first; all five pages
+landed (v0.6.0): entry scan, config export (edgetunnel/V2rayN/Clash),
+exit evaluation, combination ranking with one-click optimize, and
+scheduled monitor re-checks with history trend. Global task progress
+stays visible in the top bar across pages. The app icon is generated
+from Rust code at build time, so the repo is text-only.
 
 ## Conventions
 

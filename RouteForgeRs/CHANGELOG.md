@@ -1,5 +1,49 @@
 # Changelog
 
+## 0.6.0 — G5 monitoring & history
+
+- Scheduled monitor re-tests of current top entries (interval +
+  degradation threshold persisted, countdown on config page, manual
+  re-test button, segmented progress, top-bar global progress)
+- Degradation banner with one-click new-config copy / re-optimize;
+  monitor log persisted (`monitor_log`, schema v4) and listed
+- Dashboard trend chart reads real SQLite history (entry median /
+  combination estimate toggle, min/max/latest labels, empty states)
+
+## 0.5.0 — G4 combination recommendation
+
+- Combination engine: top entries x top exits -> Top-5 with estimated
+  total latency model and bottleneck explanation, persisted to
+  `combinations` (schema v3), restored on startup
+- Combine page: three-segment optimize progress, one-click optimize
+  (entry -> exit -> combine chained, cancellable from top bar),
+  compute-from-existing-data button
+- Dashboard cards now real: best entry / best exit / estimated total /
+  combined score; one-click optimize enabled
+
+## 0.4.0 — G3 exit evaluation + global progress
+
+- Exit page wired: editable ProxyIP source list + optional remote https
+  sources (cached), TCP coarse screen, then target-site latency matrix
+  (default claude.ai/chatgpt.com/google/github) through each ProxyIP
+  via SNI forwarding, egress IP/country from trace, exit scoring with
+  SG/JP/KR preference and HK warning; results in
+  `exit_results`/`target_latencies` (schema v2)
+- Global progress system: top bar shows running task, phase,
+  percentage, counts, elapsed/ETA and cancel on every page; segmented
+  coarse/fine bars on entry/exit pages; dashboard task-status card
+- `--autostart entry|exit|optimize` for automation/screenshots
+
+## 0.3.0 — G2 config export
+
+- Config page export wired: edgetunnel custom-preferred lines (verified
+  `IP:port#remark` format, editable template), V2rayN vless:// links,
+  Clash/mihomo YAML fragment, plain IP:port list — generated from the
+  latest entry scan's top N with live preview and one-click copy
+- UUID entered per export, never persisted; domain/path/top-N/template
+  persist in settings; export events logged to `exports_log`
+- Pure generation functions snapshot-tested for all four formats
+
 ## Unreleased — icon codegen
 
 - App icon is now generated from code (`src/icon.rs`, analytic rendering

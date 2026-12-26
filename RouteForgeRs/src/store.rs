@@ -11,7 +11,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, SyncSender};
 
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 4;
 const COMMAND_CHANNEL_CAPACITY: usize = 128;
 
 /// Summary of the most recent run, for the status bar / dashboard.
@@ -42,6 +42,45 @@ pub struct EntryResultRow {
     pub samples: Vec<(Option<f64>, bool, Option<String>)>,
 }
 
+/// (target host, median_ms, p95_ms, ok_count, attempts, error)
+pub type TargetRow = (String, Option<f64>, Option<f64>, i64, i64, Option<String>);
+
+/// One exit result row for batch insert (G3), with its target matrix.
+#[derive(Debug, Clone)]
+pub struct ExitResultRow {
+    pub host: String,
+    pub port: u16,
+    pub label: String,
+    pub country: Option<String>,
+    pub exit_ip: Option<String>,
+    pub colo: Option<String>,
+    pub tcp_median_ms: Option<f64>,
+    pub tcp_p95_ms: Option<f64>,
+    pub score: Option<f64>,
+    pub rank: Option<i64>,
+    pub error: Option<String>,
+    pub targets: Vec<TargetRow>,
+}
+
+/// One combination row (G4), denormalized entry/exit identifiers.
+#[derive(Debug, Clone)]
+pub struct CombinationRow {
+    pub entry_ip: String,
+    pub entry_port: u16,
+    pub colo: Option<String>,
+    pub entry_median_ms: f64,
+    pub exit_host: String,
+    pub exit_country: Option<String>,
+    pub exit_ip: Option<String>,
+    pub est_total_ms: f64,
+    pub score: f64,
+    pub bottleneck: String,
+    pub rank: i64,
+}
+
+pub type HistorySeries = Vec<(String, f64)>;
+pub type MonitorLogRow = (String, String, String, bool);
+
 type Reply<T> = Sender<Result<T, String>>;
 
 enum Command {
@@ -59,6 +98,37 @@ enum Command {
         reply: Reply<()>,
     },
     LatestEntryResults(usize, Reply<Vec<EntryResultRow>>),
+    LogExport {
+        created_at: String,
+        format: String,
+        summary: String,
+    },
+    CountExports(Reply<i64>),
+    InsertExitRun {
+        started_at: String,
+        finished_at: String,
+        network_label: String,
+        params_json: String,
+        status: String,
+        rows: Vec<ExitResultRow>,
+        reply: Reply<i64>,
+    },
+    LatestExitResults(usize, Reply<Vec<ExitResultRow>>),
+    InsertCombineRun {
+        started_at: String,
+        network_label: String,
+        rows: Vec<CombinationRow>,
+    },
+    LatestCombinations(usize, Reply<Vec<CombinationRow>>),
+    LatestRunOfKind(String, Reply<Option<LatestRun>>),
+    LogMonitor {
+        created_at: String,
+        kind: String,
+        detail: String,
+        degraded: bool,
+    },
+    MonitorLogs(usize, Reply<Vec<MonitorLogRow>>),
+    History(Reply<(HistorySeries, HistorySeries)>),
     /// Insert a finished entry-scan run + all rows in one transaction.
     InsertEntryRun {
         started_at: String,
@@ -201,6 +271,92 @@ impl DbHandle {
     pub fn latest_entry_results(&self, limit: usize) -> Result<Vec<EntryResultRow>, String> {
         self.request(|r| Command::LatestEntryResults(limit, r))
     }
+
+    /// Record an export in `exports_log` (fire-and-forget; summary must
+    /// never contain credentials such as UUIDs).
+    pub fn log_export_async(&self, created_at: String, format: String, summary: String) {
+        let _ = self.tx.try_send(Command::LogExport {
+            created_at,
+            format,
+            summary,
+        });
+    }
+
+    #[allow(dead_code)] // tests / future history view
+    pub fn count_exports(&self) -> Result<i64, String> {
+        self.request(Command::CountExports)
+    }
+
+    pub fn insert_exit_run(
+        &self,
+        started_at: String,
+        finished_at: String,
+        network_label: String,
+        params_json: String,
+        status: String,
+        rows: Vec<ExitResultRow>,
+    ) -> Result<i64, String> {
+        self.request(|reply| Command::InsertExitRun {
+            started_at,
+            finished_at,
+            network_label,
+            params_json,
+            status,
+            rows,
+            reply,
+        })
+    }
+
+    pub fn latest_exit_results(&self, limit: usize) -> Result<Vec<ExitResultRow>, String> {
+        self.request(|r| Command::LatestExitResults(limit, r))
+    }
+
+    pub fn insert_combine_run_async(
+        &self,
+        started_at: String,
+        network_label: String,
+        rows: Vec<CombinationRow>,
+    ) {
+        let _ = self.tx.try_send(Command::InsertCombineRun {
+            started_at,
+            network_label,
+            rows,
+        });
+    }
+
+    pub fn latest_combinations(&self, limit: usize) -> Result<Vec<CombinationRow>, String> {
+        self.request(|r| Command::LatestCombinations(limit, r))
+    }
+
+    pub fn latest_run_of_kind(&self, kind: &str) -> Result<Option<LatestRun>, String> {
+        let kind = kind.to_string();
+        self.request(|r| Command::LatestRunOfKind(kind, r))
+    }
+
+    pub fn log_monitor_async(
+        &self,
+        created_at: String,
+        kind: String,
+        detail: String,
+        degraded: bool,
+    ) {
+        let _ = self.tx.try_send(Command::LogMonitor {
+            created_at,
+            kind,
+            detail,
+            degraded,
+        });
+    }
+
+    pub fn monitor_logs(&self, limit: usize) -> Result<Vec<MonitorLogRow>, String> {
+        self.request(|r| Command::MonitorLogs(limit, r))
+    }
+
+    /// (entry best-median history, combination est-total history),
+    /// oldest first, for trend charts.
+    pub fn history(&self) -> Result<(HistorySeries, HistorySeries), String> {
+        self.request(Command::History)
+    }
 }
 
 fn db_actor_loop(mut db: Db, rx: Receiver<Command>) {
@@ -243,6 +399,70 @@ fn db_actor_loop(mut db: Db, rx: Receiver<Command>) {
             }
             Command::LatestEntryResults(limit, reply) => {
                 let _ = reply.send(db.latest_entry_results(limit));
+            }
+            Command::LogExport {
+                created_at,
+                format,
+                summary,
+            } => {
+                if let Err(e) = db.log_export(&created_at, &format, &summary) {
+                    eprintln!("[routeforgers] export log failed: {e}");
+                }
+            }
+            Command::CountExports(reply) => {
+                let _ = reply.send(db.count_exports());
+            }
+            Command::InsertExitRun {
+                started_at,
+                finished_at,
+                network_label,
+                params_json,
+                status,
+                rows,
+                reply,
+            } => {
+                let _ = reply.send(db.insert_exit_run(
+                    &started_at,
+                    &finished_at,
+                    &network_label,
+                    &params_json,
+                    &status,
+                    &rows,
+                ));
+            }
+            Command::LatestExitResults(limit, reply) => {
+                let _ = reply.send(db.latest_exit_results(limit));
+            }
+            Command::InsertCombineRun {
+                started_at,
+                network_label,
+                rows,
+            } => {
+                if let Err(e) = db.insert_combine_run(&started_at, &network_label, &rows) {
+                    eprintln!("[routeforgers] combine save failed: {e}");
+                }
+            }
+            Command::LatestCombinations(limit, reply) => {
+                let _ = reply.send(db.latest_combinations(limit));
+            }
+            Command::LatestRunOfKind(kind, reply) => {
+                let _ = reply.send(db.latest_run_of_kind(&kind));
+            }
+            Command::LogMonitor {
+                created_at,
+                kind,
+                detail,
+                degraded,
+            } => {
+                if let Err(e) = db.log_monitor(&created_at, &kind, &detail, degraded) {
+                    eprintln!("[routeforgers] monitor log failed: {e}");
+                }
+            }
+            Command::MonitorLogs(limit, reply) => {
+                let _ = reply.send(db.monitor_logs(limit));
+            }
+            Command::History(reply) => {
+                let _ = reply.send(db.history());
             }
             Command::InsertEntryRun {
                 started_at,
@@ -339,6 +559,88 @@ impl Db {
                 ",
             )
             .map_err(|e| e.to_string())?;
+            tx.pragma_update(None, "user_version", 1)
+                .map_err(|e| e.to_string())?;
+            tx.commit().map_err(|e| e.to_string())?;
+        }
+        if version < 2 {
+            let tx = self.conn.transaction().map_err(|e| e.to_string())?;
+            tx.execute_batch(
+                "
+                CREATE TABLE exit_results (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    run_id INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+                    host TEXT NOT NULL,
+                    port INTEGER NOT NULL,
+                    label TEXT NOT NULL DEFAULT '',
+                    country TEXT,
+                    exit_ip TEXT,
+                    colo TEXT,
+                    tcp_median_ms REAL,
+                    tcp_p95_ms REAL,
+                    score REAL,
+                    rank INTEGER,
+                    error TEXT
+                );
+                CREATE INDEX idx_exit_results_run ON exit_results(run_id, rank);
+                CREATE TABLE target_latencies (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    exit_id INTEGER NOT NULL REFERENCES exit_results(id) ON DELETE CASCADE,
+                    target_host TEXT NOT NULL,
+                    median_ms REAL,
+                    p95_ms REAL,
+                    ok_count INTEGER NOT NULL DEFAULT 0,
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    error TEXT
+                );
+                ",
+            )
+            .map_err(|e| e.to_string())?;
+            tx.pragma_update(None, "user_version", 2)
+                .map_err(|e| e.to_string())?;
+            tx.commit().map_err(|e| e.to_string())?;
+        }
+        if version < 3 {
+            let tx = self.conn.transaction().map_err(|e| e.to_string())?;
+            tx.execute_batch(
+                "
+                CREATE TABLE combinations (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    run_id INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+                    entry_ip TEXT NOT NULL,
+                    entry_port INTEGER NOT NULL,
+                    colo TEXT,
+                    entry_median_ms REAL NOT NULL,
+                    exit_host TEXT NOT NULL,
+                    exit_country TEXT,
+                    exit_ip TEXT,
+                    est_total_ms REAL NOT NULL,
+                    score REAL NOT NULL,
+                    bottleneck TEXT NOT NULL DEFAULT '',
+                    rank INTEGER NOT NULL
+                );
+                CREATE INDEX idx_combinations_run ON combinations(run_id, rank);
+                ",
+            )
+            .map_err(|e| e.to_string())?;
+            tx.pragma_update(None, "user_version", 3)
+                .map_err(|e| e.to_string())?;
+            tx.commit().map_err(|e| e.to_string())?;
+        }
+        if version < 4 {
+            let tx = self.conn.transaction().map_err(|e| e.to_string())?;
+            tx.execute_batch(
+                "
+                CREATE TABLE monitor_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    created_at TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    detail TEXT NOT NULL DEFAULT '',
+                    degraded INTEGER NOT NULL DEFAULT 0
+                );
+                ",
+            )
+            .map_err(|e| e.to_string())?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)
                 .map_err(|e| e.to_string())?;
             tx.commit().map_err(|e| e.to_string())?;
@@ -392,7 +694,7 @@ impl Db {
                         (SELECT MIN(tcp_median_ms) FROM entry_results WHERE run_id = r.id),
                         (SELECT tcp_p95_ms FROM entry_results WHERE run_id = r.id
                          AND tcp_median_ms IS NOT NULL ORDER BY tcp_median_ms ASC LIMIT 1)
-                 FROM runs r ORDER BY r.id DESC LIMIT 1",
+                 FROM runs r WHERE r.kind = 'entry' ORDER BY r.id DESC LIMIT 1",
                 [],
                 |r| {
                     Ok(LatestRun {
@@ -469,6 +771,292 @@ impl Db {
             .map_err(|e| e.to_string())?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())
+    }
+
+    fn log_export(&self, created_at: &str, format: &str, summary: &str) -> Result<(), String> {
+        self.conn
+            .execute(
+                "INSERT INTO exports_log(created_at, format, run_id, summary)
+                 VALUES(?1, ?2, (SELECT MAX(id) FROM runs WHERE kind = 'entry'), ?3)",
+                params![created_at, format, summary],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    fn count_exports(&self) -> Result<i64, String> {
+        self.conn
+            .query_row("SELECT COUNT(*) FROM exports_log", [], |r| r.get(0))
+            .map_err(|e| e.to_string())
+    }
+
+    fn insert_exit_run(
+        &mut self,
+        started_at: &str,
+        finished_at: &str,
+        network_label: &str,
+        params_json: &str,
+        status: &str,
+        rows: &[ExitResultRow],
+    ) -> Result<i64, String> {
+        let tx = self.conn.transaction().map_err(|e| e.to_string())?;
+        tx.execute(
+            "INSERT INTO runs(kind, started_at, finished_at, network_label, params_json, status)
+             VALUES('exit', ?1, ?2, ?3, ?4, ?5)",
+            params![started_at, finished_at, network_label, params_json, status],
+        )
+        .map_err(|e| e.to_string())?;
+        let run_id = tx.last_insert_rowid();
+        for row in rows {
+            tx.execute(
+                "INSERT INTO exit_results
+                 (run_id, host, port, label, country, exit_ip, colo, tcp_median_ms, tcp_p95_ms, score, rank, error)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                params![
+                    run_id, row.host, row.port, row.label, row.country, row.exit_ip,
+                    row.colo, row.tcp_median_ms, row.tcp_p95_ms, row.score, row.rank,
+                    row.error
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+            let exit_id = tx.last_insert_rowid();
+            for (host, median, p95, ok, attempts, error) in &row.targets {
+                tx.execute(
+                    "INSERT INTO target_latencies(exit_id, target_host, median_ms, p95_ms, ok_count, attempts, error)
+                     VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![exit_id, host, median, p95, ok, attempts, error],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(run_id)
+    }
+
+    fn latest_exit_results(&self, limit: usize) -> Result<Vec<ExitResultRow>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, host, port, label, country, exit_ip, colo,
+                        tcp_median_ms, tcp_p95_ms, score, rank, error
+                 FROM exit_results
+                 WHERE run_id = (SELECT MAX(id) FROM runs WHERE kind = 'exit')
+                 ORDER BY rank IS NULL, rank ASC, score DESC
+                 LIMIT ?1",
+            )
+            .map_err(|e| e.to_string())?;
+        let base = stmt
+            .query_map([limit as i64], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    ExitResultRow {
+                        host: r.get(1)?,
+                        port: r.get::<_, i64>(2)? as u16,
+                        label: r.get(3)?,
+                        country: r.get(4)?,
+                        exit_ip: r.get(5)?,
+                        colo: r.get(6)?,
+                        tcp_median_ms: r.get(7)?,
+                        tcp_p95_ms: r.get(8)?,
+                        score: r.get(9)?,
+                        rank: r.get(10)?,
+                        error: r.get(11)?,
+                        targets: Vec::new(),
+                    },
+                ))
+            })
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::with_capacity(base.len());
+        for (exit_id, mut row) in base {
+            let mut tstmt = self
+                .conn
+                .prepare(
+                    "SELECT target_host, median_ms, p95_ms, ok_count, attempts, error
+                     FROM target_latencies WHERE exit_id = ?1 ORDER BY id",
+                )
+                .map_err(|e| e.to_string())?;
+            row.targets = tstmt
+                .query_map([exit_id], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                })
+                .map_err(|e| e.to_string())?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?;
+            out.push(row);
+        }
+        Ok(out)
+    }
+
+    fn latest_run_of_kind(&self, kind: &str) -> Result<Option<LatestRun>, String> {
+        self.conn
+            .query_row(
+                "SELECT id, started_at, kind, network_label, status, NULL, NULL
+                 FROM runs WHERE kind = ?1 ORDER BY id DESC LIMIT 1",
+                [kind],
+                |r| {
+                    Ok(LatestRun {
+                        id: r.get(0)?,
+                        started_at: r.get(1)?,
+                        kind: r.get(2)?,
+                        network_label: r.get(3)?,
+                        status: r.get(4)?,
+                        best_tcp_median_ms: r.get(5)?,
+                        best_tcp_p95_ms: r.get(6)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| e.to_string())
+    }
+
+    fn insert_combine_run(
+        &mut self,
+        started_at: &str,
+        network_label: &str,
+        rows: &[CombinationRow],
+    ) -> Result<i64, String> {
+        let tx = self.conn.transaction().map_err(|e| e.to_string())?;
+        tx.execute(
+            "INSERT INTO runs(kind, started_at, finished_at, network_label, params_json, status)
+             VALUES('combine', ?1, ?1, ?2, '{}', 'done')",
+            params![started_at, network_label],
+        )
+        .map_err(|e| e.to_string())?;
+        let run_id = tx.last_insert_rowid();
+        for row in rows {
+            tx.execute(
+                "INSERT INTO combinations
+                 (run_id, entry_ip, entry_port, colo, entry_median_ms, exit_host,
+                  exit_country, exit_ip, est_total_ms, score, bottleneck, rank)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                params![
+                    run_id,
+                    row.entry_ip,
+                    row.entry_port,
+                    row.colo,
+                    row.entry_median_ms,
+                    row.exit_host,
+                    row.exit_country,
+                    row.exit_ip,
+                    row.est_total_ms,
+                    row.score,
+                    row.bottleneck,
+                    row.rank
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(run_id)
+    }
+
+    fn latest_combinations(&self, limit: usize) -> Result<Vec<CombinationRow>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT entry_ip, entry_port, colo, entry_median_ms, exit_host,
+                        exit_country, exit_ip, est_total_ms, score, bottleneck, rank
+                 FROM combinations
+                 WHERE run_id = (SELECT MAX(id) FROM runs WHERE kind = 'combine')
+                 ORDER BY rank ASC LIMIT ?1",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([limit as i64], |r| {
+                Ok(CombinationRow {
+                    entry_ip: r.get(0)?,
+                    entry_port: r.get::<_, i64>(1)? as u16,
+                    colo: r.get(2)?,
+                    entry_median_ms: r.get(3)?,
+                    exit_host: r.get(4)?,
+                    exit_country: r.get(5)?,
+                    exit_ip: r.get(6)?,
+                    est_total_ms: r.get(7)?,
+                    score: r.get(8)?,
+                    bottleneck: r.get(9)?,
+                    rank: r.get(10)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
+    }
+
+    fn log_monitor(
+        &self,
+        created_at: &str,
+        kind: &str,
+        detail: &str,
+        degraded: bool,
+    ) -> Result<(), String> {
+        self.conn
+            .execute(
+                "INSERT INTO monitor_log(created_at, kind, detail, degraded)
+                 VALUES(?1, ?2, ?3, ?4)",
+                params![created_at, kind, detail, i64::from(degraded)],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    fn monitor_logs(&self, limit: usize) -> Result<Vec<(String, String, String, bool)>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT created_at, kind, detail, degraded FROM monitor_log
+                 ORDER BY id DESC LIMIT ?1",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([limit as i64], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, i64>(3)? != 0))
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
+    }
+
+    fn history(&self) -> Result<(HistorySeries, HistorySeries), String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT r.started_at, MIN(e.tcp_median_ms)
+                 FROM runs r JOIN entry_results e ON e.run_id = r.id
+                 WHERE r.kind = 'entry' AND e.tcp_median_ms IS NOT NULL
+                 GROUP BY r.id ORDER BY r.id DESC LIMIT 60",
+            )
+            .map_err(|e| e.to_string())?;
+        let mut entry: HistorySeries = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        entry.reverse();
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT r.started_at, MIN(c.est_total_ms)
+                 FROM runs r JOIN combinations c ON c.run_id = r.id
+                 WHERE r.kind = 'combine'
+                 GROUP BY r.id ORDER BY r.id DESC LIMIT 60",
+            )
+            .map_err(|e| e.to_string())?;
+        let mut combine: HistorySeries = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        combine.reverse();
+        Ok((entry, combine))
     }
 
     fn insert_entry_run(
@@ -613,6 +1201,51 @@ mod tests {
         let results = db.latest_entry_results(10).unwrap();
         assert_eq!(results.len(), 2);
         assert_eq!(results[0].ip, "192.0.2.1");
+    }
+
+    #[test]
+    fn batch_insert_exit_run_with_targets() {
+        let db = DbHandle::open_in_memory().unwrap();
+        let rows = vec![ExitResultRow {
+            host: "proxyip.sg.example.net".into(),
+            port: 443,
+            label: "SG".into(),
+            country: Some("SG".into()),
+            exit_ip: Some("203.0.113.7".into()),
+            colo: Some("SIN".into()),
+            tcp_median_ms: Some(60.0),
+            tcp_p95_ms: Some(80.0),
+            score: Some(82.0),
+            rank: Some(1),
+            error: None,
+            targets: vec![
+                ("claude.ai".into(), Some(150.0), Some(180.0), 3, 3, None),
+                (
+                    "github.com".into(),
+                    None,
+                    None,
+                    0,
+                    3,
+                    Some("tls:timeout".into()),
+                ),
+            ],
+        }];
+        db.insert_exit_run(
+            "2026-12-26 15:00:00".into(),
+            "2026-12-26 15:01:00".into(),
+            "test".into(),
+            "{}".into(),
+            "done".into(),
+            rows,
+        )
+        .unwrap();
+        let got = db.latest_exit_results(10).unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].country.as_deref(), Some("SG"));
+        assert_eq!(got[0].targets.len(), 2);
+        assert_eq!(got[0].targets[0].1, Some(150.0));
+        // Status-bar latest run stays entry-only.
+        assert_eq!(db.latest_run().unwrap(), None);
     }
 
     #[test]

@@ -13,7 +13,7 @@ not provide any proxy service.
 
 ## Status
 
-GUI-first development. Current stage **G1** (entry scan wired): native GUI
+GUI-first development. Current stage **G5** (entry + export + exit + combination + monitoring wired; feature-complete): native GUI
 (egui/eframe, no WebView), five pages (Dashboard / Entry Scan / Exit Test /
 Combine / Config & Monitor), dark theme, SQLite-backed settings. Entry
 scanning is real; remaining data areas show clearly labelled sample data
@@ -23,11 +23,11 @@ until their stage wires in:
 |---|---|
 | G0 | GUI shell + SQLite schema/settings |
 | G0.1 | Visual polish, no-console Windows launch, app icon |
-| G1 | Entry scan: IP ranges, TCP/TLS/download probes, colo detection (current) |
-| G2 | Config export (edgetunnel / V2rayN / Clash text, copy to paste) |
-| G3 | Exit evaluation: availability, target-site latency, reputation |
+| G1 | Entry scan: IP ranges, TCP/TLS/download probes, colo detection |
+| G2 | Config export (edgetunnel / V2rayN / Clash / IP:port text, copy to paste) |
+| G3 | Exit evaluation: ProxyIP sources, target-site latency matrix, egress ID |
 | G4 | Combination engine: top-5 entry × exit with bottleneck notes |
-| G5 | Monitoring: scheduled re-tests, history trends, degradation alerts |
+| G5 | Monitoring: scheduled re-tests, history trends, degradation alerts (current) |
 | G6 | Distribution (later) |
 
 ## Deliverable shape
@@ -74,10 +74,68 @@ Built to stay at 60 fps while scanning:
 - Large tables render virtualized (`show_rows`, visible rows only);
   chart series are decimated before drawing.
 
+## Config export (G2)
+
+From the latest entry scan's top entries, the Config page generates four
+paste-ready formats: edgetunnel custom-preferred lines
+(`IP:port#remark`, one per line, editable template with
+`{ip} {port} {colo} {ms}` placeholders — format verified against the
+edgetunnel docs), V2rayN `vless://` links and a Clash/mihomo YAML
+fragment (entry IP as address, your domain as SNI/Host, WS+TLS), and a
+plain `IP:port` list. The UUID is entered per export and is **never
+persisted**; export events are logged to `exports_log` (count only, no
+credentials). The tool only copies text — it never edits panel/client
+configuration itself.
+
+## Exit evaluation (G3) and global progress
+
+ProxyIP candidates come from an editable source list plus optional
+remote https source URLs (cached in `sources_cache`). A ProxyIP forwards
+TLS by SNI to Cloudflare-hosted sites, so the probe connects to the
+ProxyIP with SNI = target host to time the user -> ProxyIP -> target
+path, and reads egress IP/country from `/cdn-cgi/trace` (`ip=`/`loc=`)
+through the same endpoint. Non-Cloudflare targets may fail through a
+ProxyIP and are recorded as such. Default candidates are the
+community-documented regional ProxyIP domains
+(`proxyip.{sg,jp,kr,hk,us,de}.cmliussss.net`); their reachability was
+not verifiable from the build machine (intercepted egress), so the UI
+labels them unverified and the first local run is the verification.
+SG/JP/KR score a preference bonus; HK is penalized and flagged as not
+recommended for AI login-class targets.
+
+Every background job (entry/exit/optimize/monitor) drives a global
+progress system: the top bar always shows task name, current phase,
+percentage, counts, elapsed/ETA and a cancel button on every page;
+entry/exit pages add segmented coarse/fine bars, the combine page a
+three-segment optimize bar, and the dashboard a task-status card.
+
+## Combination (G4)
+
+Top entries x top exits are ranked into Top-5 combinations (at most two
+per exit host for diversity). The estimated total latency replaces the
+user->ProxyIP leg already inside the target matrix with the measured
+entry median: `est = entry_median + max(target_avg - exit_tcp, 15% of
+target_avg)`. It is a ranking estimate, labelled as such; acceptance
+still uses the measured entry median (<= 130 ms). Each card explains the
+bottleneck segment. One-click optimize chains entry scan -> exit
+evaluation -> combination with a three-segment progress bar, and the
+dashboard cards show the real best entry/exit/combination.
+
+## Monitoring & history (G5)
+
+While the app runs, scheduled re-tests (configurable interval and
+degradation threshold, persisted) re-probe the current top entries;
+results land in `monitor_log`, degradation beyond the threshold (and
+above the 130 ms line) raises a banner with one-click new-config copy
+or full re-optimize. The dashboard trend chart reads real SQLite
+history (entry best-median or combination estimate series), and the
+config page shows the next re-test countdown plus the monitor log.
+
 ## Data
 
 All runtime and result data lives in SQLite (`runs`, `entry_results`,
-`probe_samples`, `sources_cache`, `settings`, `exports_log`), WAL mode,
+`probe_samples`, `exit_results`, `target_latencies`, `combinations`,
+`monitor_log`, `sources_cache`, `settings`, `exports_log`), WAL mode,
 schema migrated via `user_version`. Back up by copying the one `.db` file.
 
 ## Scanning behaviour

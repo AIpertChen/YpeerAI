@@ -323,16 +323,22 @@ fn decode_chunked(body: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Parse `colo=XXX` from a `/cdn-cgi/trace` body.
-pub fn parse_trace_colo(body: &str) -> Option<String> {
+/// Parse one `key=value` field from a `/cdn-cgi/trace` body.
+pub fn parse_trace_field(body: &str, key: &str) -> Option<String> {
+    let prefix = format!("{key}=");
     body.lines().find_map(|line| {
-        line.strip_prefix("colo=")
+        line.strip_prefix(&prefix)
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty())
     })
 }
 
-async fn https_get_via_ip(
+/// Parse `colo=XXX` from a `/cdn-cgi/trace` body.
+pub fn parse_trace_colo(body: &str) -> Option<String> {
+    parse_trace_field(body, "colo")
+}
+
+pub async fn https_get_via_ip(
     ip: IpAddr,
     port: u16,
     host: &str,
@@ -387,6 +393,60 @@ async fn https_get_via_ip_with(
     let (status, body) =
         parse_http_response(&raw).ok_or_else(|| "http:bad-response".to_string())?;
     Ok((status, body, tls_ms))
+}
+
+/// Time a full HTTPS request through a fixed IP with SNI = host:
+/// TCP + TLS + HTTP until response headers complete. Returns
+/// (status, total_ms). Used for ProxyIP target-matrix probes where the
+/// IP is the ProxyIP and the SNI selects the forwarded target.
+pub async fn https_probe_timing(
+    ip: IpAddr,
+    port: u16,
+    host: &str,
+    path: &str,
+) -> Result<(u16, f64), String> {
+    let connector = tls_connector();
+    let addr = SocketAddr::new(ip, port);
+    let started = Instant::now();
+    let tcp = tokio::time::timeout(TLS_TIMEOUT, TcpStream::connect(addr))
+        .await
+        .map_err(|_| "tcp:timeout".to_string())?
+        .map_err(|e| classify_io_error("tcp", &e))?;
+    let server_name =
+        ServerName::try_from(host.to_string()).map_err(|_| "tls:bad-host".to_string())?;
+    let mut tls = tokio::time::timeout(TLS_TIMEOUT, connector.connect(server_name, tcp))
+        .await
+        .map_err(|_| "tls:timeout".to_string())?
+        .map_err(|e| classify_io_error("tls", &e))?;
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: RouteForgeRs\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+    );
+    tls.write_all(req.as_bytes())
+        .await
+        .map_err(|e| classify_io_error("http-write", &e))?;
+    let mut raw = Vec::with_capacity(4096);
+    let mut buf = [0u8; 4096];
+    loop {
+        match tokio::time::timeout(TLS_TIMEOUT, tls.read(&mut buf)).await {
+            Ok(Ok(0)) => break,
+            Ok(Ok(n)) => {
+                raw.extend_from_slice(&buf[..n]);
+                if find_subslice(&raw, b"\r\n\r\n").is_some() || raw.len() > 65536 {
+                    break;
+                }
+            }
+            Ok(Err(e)) => return Err(classify_io_error("http-read", &e)),
+            Err(_) => return Err("http:timeout".to_string()),
+        }
+    }
+    let total_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let head = String::from_utf8_lossy(&raw).into_owned();
+    let status: u16 = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|v| v.parse().ok())
+        .ok_or_else(|| "http:bad-response".to_string())?;
+    Ok((status, total_ms))
 }
 
 /// Fetch the official Cloudflare IPv4 ranges (normal DNS + TLS).

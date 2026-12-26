@@ -26,10 +26,14 @@
 //! Acceptance: best true-connect median <= 130 ms (p95 recorded only).
 
 use crate::probe::{
-    fetch_cf_ranges, parse_ranges, probe_fine, probe_tcp, sample_candidates, EntryMeasurement,
-    EntryScanParams, FALLBACK_RANGES, SOURCE_CACHE_NAME,
+    fetch_cf_ranges, parse_ranges, probe_fine, probe_tcp, sample_candidates, EntryCandidate,
+    EntryMeasurement, EntryScanParams, FALLBACK_RANGES, SOURCE_CACHE_NAME,
 };
-use crate::store::{DbHandle, EntryResultRow};
+use crate::probe_exit::{
+    fetch_source_url, parse_exit_sources, probe_exit_coarse, probe_exit_fine, ExitMeasurement,
+    ExitScanParams,
+};
+use crate::store::{DbHandle, EntryResultRow, ExitResultRow};
 use std::sync::mpsc::{Receiver, SyncSender};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -54,6 +58,33 @@ pub struct ScanSummary {
     pub cancelled: bool,
 }
 
+/// Summary handed to the GUI when an exit scan ends.
+#[derive(Debug, Clone)]
+pub struct ExitSummary {
+    pub total: usize,
+    pub ok: usize,
+    pub fine_done: usize,
+    pub elapsed_ms: u64,
+    pub best_host: Option<String>,
+    pub best_country: Option<String>,
+    pub best_score: Option<f64>,
+    pub source_note: String,
+    pub started_at: String,
+    pub cancelled: bool,
+}
+
+/// Summary of a monitor re-test of the current best entries.
+#[derive(Debug, Clone)]
+pub struct MonitorSummary {
+    pub checked: usize,
+    pub ok: usize,
+    pub best_median_ms: Option<f64>,
+    pub best_ip: Option<String>,
+    pub elapsed_ms: u64,
+    pub started_at: String,
+    pub cancelled: bool,
+}
+
 /// Events streamed from a background job to the GUI (bounded channel).
 #[derive(Debug)]
 pub enum JobEvent {
@@ -63,8 +94,19 @@ pub enum JobEvent {
         done: usize,
         total: usize,
     },
+    /// Phase-level progress for the global/segmented progress bars:
+    /// phase index within the job, display label, done/total in phase.
+    Phase {
+        index: usize,
+        label: String,
+        done: usize,
+        total: usize,
+    },
     EntryMeasured(Box<EntryMeasurement>),
+    ExitMeasured(Box<ExitMeasurement>),
+    MonitorFinished(Box<MonitorSummary>),
     Finished(Box<ScanSummary>),
+    ExitFinished(Box<ExitSummary>),
     Failed(String),
 }
 
@@ -106,6 +148,33 @@ impl WorkerRuntime {
         let job_cancel = cancel.clone();
         self.runtime.spawn(async move {
             run_entry_scan(params, store, network_label, tx, job_cancel).await;
+        });
+        JobHandle { cancel, events: rx }
+    }
+
+    /// Spawn a full exit scan: sources -> coarse -> target matrix -> save.
+    pub fn spawn_exit_scan(
+        &self,
+        params: ExitScanParams,
+        store: DbHandle,
+        network_label: String,
+    ) -> JobHandle {
+        let cancel = CancellationToken::new();
+        let (tx, rx) = std::sync::mpsc::sync_channel(EVENT_CHANNEL_CAPACITY);
+        let job_cancel = cancel.clone();
+        self.runtime.spawn(async move {
+            run_exit_scan(params, store, network_label, tx, job_cancel).await;
+        });
+        JobHandle { cancel, events: rx }
+    }
+
+    /// Spawn a monitor re-test over known entry candidates (TCP only).
+    pub fn spawn_monitor_retest(&self, candidates: Vec<EntryCandidate>) -> JobHandle {
+        let cancel = CancellationToken::new();
+        let (tx, rx) = std::sync::mpsc::sync_channel(EVENT_CHANNEL_CAPACITY);
+        let job_cancel = cancel.clone();
+        self.runtime.spawn(async move {
+            run_monitor_retest(candidates, tx, job_cancel).await;
         });
         JobHandle { cancel, events: rx }
     }
@@ -324,6 +393,17 @@ async fn run_entry_scan(
                     },
                 )
                 .await;
+                let _ = send_event(
+                    &tx,
+                    &cancel,
+                    JobEvent::Phase {
+                        index: 0,
+                        label: "入口粗筛".to_string(),
+                        done,
+                        total,
+                    },
+                )
+                .await;
             }
         }
     }
@@ -399,6 +479,17 @@ async fn run_entry_scan(
                     JobEvent::Progress {
                         done: scaled.min(total),
                         total,
+                    },
+                )
+                .await;
+                let _ = send_event(
+                    &tx,
+                    &cancel,
+                    JobEvent::Phase {
+                        index: 1,
+                        label: "入口精测".to_string(),
+                        done: fine_done,
+                        total: fine_total,
                     },
                 )
                 .await;
@@ -500,6 +591,405 @@ async fn run_entry_scan(
         &tx,
         &CancellationToken::new(),
         JobEvent::Finished(Box::new(summary)),
+    )
+    .await;
+}
+
+async fn run_exit_scan(
+    params: ExitScanParams,
+    store: DbHandle,
+    network_label: String,
+    tx: SyncSender<JobEvent>,
+    cancel: CancellationToken,
+) {
+    let started = Instant::now();
+    let started_at = utc_now_string();
+    // Gather candidates: editable source text + optional remote URLs
+    // (cached in sources_cache, cache used when a fetch fails).
+    let mut candidates = parse_exit_sources(&params.sources_text);
+    let mut source_notes: Vec<String> = vec![format!("本地源 {} 个候选", candidates.len())];
+    for url in params
+        .source_urls
+        .split(['\n', ',', ';'])
+        .map(|u| u.trim())
+        .filter(|u| !u.is_empty())
+    {
+        let cache_name = format!("exit-source:{url}");
+        match fetch_source_url(url).await {
+            Ok(text) => {
+                let store2 = store.clone();
+                let fetched_at = utc_now_string();
+                let (name2, text2) = (cache_name.clone(), text.clone());
+                let _ = tokio::task::spawn_blocking(move || {
+                    store2.put_source_cache(&name2, &fetched_at, &text2)
+                })
+                .await;
+                let extra = parse_exit_sources(&text);
+                source_notes.push(format!("远程源 {url} +{} 个（已缓存）", extra.len()));
+                candidates.extend(extra);
+            }
+            Err(e) => {
+                let store2 = store.clone();
+                let name2 = cache_name.clone();
+                let cached = tokio::task::spawn_blocking(move || {
+                    store2.get_source_cache(&name2).ok().flatten()
+                })
+                .await
+                .ok()
+                .flatten();
+                match cached {
+                    Some((fetched_at, text)) => {
+                        let extra = parse_exit_sources(&text);
+                        source_notes.push(format!(
+                            "远程源 {url} 拉取失败（{e}），用缓存 {fetched_at} +{} 个",
+                            extra.len()
+                        ));
+                        candidates.extend(extra);
+                    }
+                    None => source_notes.push(format!("远程源 {url} 拉取失败（{e}），无缓存")),
+                }
+            }
+        }
+    }
+    // Dedupe across sources.
+    let mut seen = std::collections::HashSet::new();
+    candidates.retain(|c| seen.insert((c.host.clone(), c.port)));
+    let total = candidates.len();
+    let source_note = source_notes.join("；");
+    if total == 0 {
+        let _ = send_event(
+            &tx,
+            &cancel,
+            JobEvent::Failed("没有出口候选：请在出口页填写 ProxyIP 源".to_string()),
+        )
+        .await;
+        return;
+    }
+    let _ = send_event(&tx, &cancel, JobEvent::Note(source_note.clone())).await;
+
+    // ---- stage 1: TCP coarse ----
+    let mut results: Vec<ExitMeasurement> = Vec::with_capacity(total);
+    let mut cancelled = false;
+    {
+        let semaphore = Arc::new(Semaphore::new(params.concurrency.max(1)));
+        let mut set: JoinSet<ExitMeasurement> = JoinSet::new();
+        for candidate in candidates {
+            let sem = semaphore.clone();
+            let token = cancel.clone();
+            set.spawn(async move {
+                let _permit = tokio::select! {
+                    _ = token.cancelled() => {
+                        let mut m = probe_exit_coarse(candidate.clone()).await;
+                        m.error = Some("cancelled".to_string());
+                        return m;
+                    }
+                    p = sem.acquire_owned() => match p {
+                        Ok(p) => p,
+                        Err(_) => return probe_exit_coarse(candidate).await,
+                    },
+                };
+                probe_exit_coarse(candidate).await
+            });
+        }
+        let mut done = 0usize;
+        let mut last_progress = Instant::now();
+        while let Some(joined) = set.join_next().await {
+            if cancel.is_cancelled() {
+                cancelled = true;
+                set.abort_all();
+                break;
+            }
+            done += 1;
+            if let Ok(m) = joined {
+                if m.tcp_median_ms.is_some() {
+                    let _ =
+                        send_event(&tx, &cancel, JobEvent::ExitMeasured(Box::new(m.clone()))).await;
+                }
+                results.push(m);
+            }
+            if last_progress.elapsed() >= Duration::from_millis(100) || done == total {
+                last_progress = Instant::now();
+                let scaled = (done as f64 * 0.4) as usize;
+                let _ = send_event(
+                    &tx,
+                    &cancel,
+                    JobEvent::Progress {
+                        done: scaled,
+                        total,
+                    },
+                )
+                .await;
+                let _ = send_event(
+                    &tx,
+                    &cancel,
+                    JobEvent::Phase {
+                        index: 0,
+                        label: "出口粗筛".to_string(),
+                        done,
+                        total,
+                    },
+                )
+                .await;
+            }
+        }
+    }
+
+    // ---- stage 2: target matrix on the fastest ----
+    let mut fine_done = 0usize;
+    if !cancelled {
+        results.sort_by(|a, b| {
+            a.tcp_median_ms
+                .unwrap_or(f64::MAX)
+                .partial_cmp(&b.tcp_median_ms.unwrap_or(f64::MAX))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let fine_targets: Vec<ExitMeasurement> = results
+            .iter()
+            .filter(|m| m.tcp_median_ms.is_some())
+            .take(params.fine_count)
+            .cloned()
+            .collect();
+        let fine_total = fine_targets.len();
+        let _ = send_event(
+            &tx,
+            &cancel,
+            JobEvent::Note(format!(
+                "目标矩阵精测前 {fine_total} 个出口（{} 个目标站）…",
+                params.targets.len()
+            )),
+        )
+        .await;
+        let semaphore = Arc::new(Semaphore::new(params.concurrency.clamp(1, 16)));
+        let mut set: JoinSet<ExitMeasurement> = JoinSet::new();
+        for m in fine_targets {
+            let sem = semaphore.clone();
+            let token = cancel.clone();
+            let targets = params.targets.clone();
+            set.spawn(async move {
+                let _permit = tokio::select! {
+                    _ = token.cancelled() => return m,
+                    p = sem.acquire_owned() => match p {
+                        Ok(p) => p,
+                        Err(_) => return m,
+                    },
+                };
+                probe_exit_fine(m, &targets).await
+            });
+        }
+        let mut last_progress = Instant::now();
+        while let Some(joined) = set.join_next().await {
+            if cancel.is_cancelled() {
+                cancelled = true;
+                set.abort_all();
+                break;
+            }
+            if let Ok(m) = joined {
+                fine_done += 1;
+                if let Some(slot) = results
+                    .iter_mut()
+                    .find(|r| r.host == m.host && r.port == m.port)
+                {
+                    *slot = m.clone();
+                }
+                let _ = send_event(&tx, &cancel, JobEvent::ExitMeasured(Box::new(m))).await;
+            }
+            if last_progress.elapsed() >= Duration::from_millis(100) || fine_done == fine_total {
+                last_progress = Instant::now();
+                let scaled = if fine_total > 0 {
+                    (total as f64 * (0.4 + 0.6 * fine_done as f64 / fine_total as f64)) as usize
+                } else {
+                    total
+                };
+                let _ = send_event(
+                    &tx,
+                    &cancel,
+                    JobEvent::Progress {
+                        done: scaled.min(total),
+                        total,
+                    },
+                )
+                .await;
+                let _ = send_event(
+                    &tx,
+                    &cancel,
+                    JobEvent::Phase {
+                        index: 1,
+                        label: "出口精测".to_string(),
+                        done: fine_done,
+                        total: fine_total,
+                    },
+                )
+                .await;
+            }
+        }
+    }
+
+    results.retain(|m| m.error.as_deref() != Some("cancelled"));
+    results.sort_by(|a, b| {
+        b.score
+            .unwrap_or(f64::MIN)
+            .partial_cmp(&a.score.unwrap_or(f64::MIN))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let ok = results.iter().filter(|m| m.tcp_median_ms.is_some()).count();
+    let best = results.iter().find(|m| m.tcp_median_ms.is_some());
+    let summary = ExitSummary {
+        total,
+        ok,
+        fine_done,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        best_host: best.map(|m| m.host.clone()),
+        best_country: best.and_then(|m| m.country().map(|c| c.to_string())),
+        best_score: best.and_then(|m| m.score),
+        source_note,
+        started_at: started_at.clone(),
+        cancelled,
+    };
+    let rows: Vec<ExitResultRow> = results
+        .iter()
+        .enumerate()
+        .map(|(i, m)| ExitResultRow {
+            host: m.host.clone(),
+            port: m.port,
+            label: m.label.clone(),
+            country: m.country().map(|c| c.to_string()),
+            exit_ip: m.exit_ip.clone(),
+            colo: m.colo.clone(),
+            tcp_median_ms: m.tcp_median_ms,
+            tcp_p95_ms: m.tcp_p95_ms,
+            score: m.score,
+            rank: Some(i as i64 + 1),
+            error: m.error.clone(),
+            targets: m
+                .targets
+                .iter()
+                .map(|t| {
+                    (
+                        t.host.clone(),
+                        t.median_ms,
+                        t.p95_ms,
+                        t.ok_count as i64,
+                        t.attempts as i64,
+                        t.error.clone(),
+                    )
+                })
+                .collect(),
+        })
+        .collect();
+    let status = if cancelled { "cancelled" } else { "done" }.to_string();
+    let params_json = params.to_json();
+    let finished_at = utc_now_string();
+    let store2 = store.clone();
+    let save = tokio::task::spawn_blocking(move || {
+        store2.insert_exit_run(
+            started_at,
+            finished_at,
+            network_label,
+            params_json,
+            status,
+            rows,
+        )
+    })
+    .await;
+    if let Ok(Err(e)) = save {
+        let _ = send_event(
+            &tx,
+            &CancellationToken::new(),
+            JobEvent::Note(format!("出口结果写入 SQLite 失败：{e}")),
+        )
+        .await;
+    }
+    let _ = send_event(
+        &tx,
+        &CancellationToken::new(),
+        JobEvent::Progress { done: total, total },
+    )
+    .await;
+    let _ = send_event(
+        &tx,
+        &CancellationToken::new(),
+        JobEvent::ExitFinished(Box::new(summary)),
+    )
+    .await;
+}
+
+async fn run_monitor_retest(
+    candidates: Vec<EntryCandidate>,
+    tx: SyncSender<JobEvent>,
+    cancel: CancellationToken,
+) {
+    let started = Instant::now();
+    let started_at = utc_now_string();
+    let total = candidates.len();
+    let semaphore = Arc::new(Semaphore::new(50));
+    let mut set: JoinSet<EntryMeasurement> = JoinSet::new();
+    for candidate in candidates {
+        let sem = semaphore.clone();
+        let token = cancel.clone();
+        set.spawn(async move {
+            let _permit = tokio::select! {
+                _ = token.cancelled() => {
+                    let mut m = probe_tcp(candidate.clone()).await;
+                    m.error = Some("cancelled".to_string());
+                    return m;
+                }
+                p = sem.acquire_owned() => match p {
+                    Ok(p) => p,
+                    Err(_) => return probe_tcp(candidate).await,
+                },
+            };
+            probe_tcp(candidate).await
+        });
+    }
+    let mut results = Vec::new();
+    let mut cancelled = false;
+    let mut done = 0usize;
+    while let Some(joined) = set.join_next().await {
+        if cancel.is_cancelled() {
+            cancelled = true;
+            set.abort_all();
+            break;
+        }
+        done += 1;
+        if let Ok(m) = joined {
+            results.push(m);
+        }
+        let _ = send_event(&tx, &cancel, JobEvent::Progress { done, total }).await;
+        let _ = send_event(
+            &tx,
+            &cancel,
+            JobEvent::Phase {
+                index: 0,
+                label: "入口复测".to_string(),
+                done,
+                total,
+            },
+        )
+        .await;
+    }
+    results.retain(|m| m.error.as_deref() != Some("cancelled"));
+    let best = results
+        .iter()
+        .filter(|m| m.tcp_median_ms.is_some())
+        .min_by(|a, b| {
+            a.tcp_median_ms
+                .unwrap_or(f64::MAX)
+                .partial_cmp(&b.tcp_median_ms.unwrap_or(f64::MAX))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+    let summary = MonitorSummary {
+        checked: total,
+        ok: results.iter().filter(|m| m.tcp_median_ms.is_some()).count(),
+        best_median_ms: best.and_then(|m| m.tcp_median_ms),
+        best_ip: best.map(|m| m.ip.clone()),
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        started_at,
+        cancelled,
+    };
+    let _ = send_event(
+        &tx,
+        &CancellationToken::new(),
+        JobEvent::MonitorFinished(Box::new(summary)),
     )
     .await;
 }

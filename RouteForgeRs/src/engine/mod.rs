@@ -65,6 +65,147 @@ pub fn entry_score(tcp_median_ms: f64, tls_ms: Option<f64>, download_mbps: Optio
     (0.55 * latency_part + 0.20 * tls_part + 0.25 * speed_part).clamp(0.0, 100.0)
 }
 
+/// Country preference bonus for exit scoring. SG/JP/KR are preferred for
+/// AI-site access from the author's network; HK is penalized and flagged
+/// in the UI as not recommended for AI login-class targets.
+pub fn country_bonus(country: Option<&str>) -> f64 {
+    match country {
+        Some("SG") | Some("JP") | Some("KR") => 8.0,
+        Some("HK") => -12.0,
+        Some(_) => 0.0,
+        None => -4.0,
+    }
+}
+
+/// Exit score 0..=100 from endpoint latency, target-matrix average,
+/// target success rate and country preference.
+pub fn exit_score(
+    tcp_median_ms: Option<f64>,
+    target_avg_ms: Option<f64>,
+    success_rate: f64,
+    country: Option<&str>,
+) -> f64 {
+    let tcp_part = tcp_median_ms
+        .map(|m| 100.0 * (-m / 200.0).exp())
+        .unwrap_or(0.0);
+    let target_part = target_avg_ms
+        .map(|m| 100.0 * (-m / 350.0).exp())
+        .unwrap_or(0.0);
+    let base = 0.30 * tcp_part + 0.45 * target_part + 0.25 * (success_rate * 100.0);
+    (base + country_bonus(country)).clamp(0.0, 100.0)
+}
+
+/// Entry candidate for combination (decoupled from probe types).
+#[derive(Debug, Clone)]
+pub struct EntryCand {
+    pub ip: String,
+    pub port: u16,
+    pub colo: Option<String>,
+    pub median_ms: f64,
+    pub score: f64,
+}
+
+/// Exit candidate for combination.
+#[derive(Debug, Clone)]
+pub struct ExitCand {
+    pub host: String,
+    #[allow(dead_code)] // kept for proxyip export/config generation
+    pub port: u16,
+    pub country: Option<String>,
+    pub exit_ip: Option<String>,
+    pub tcp_median_ms: Option<f64>,
+    pub target_avg_ms: Option<f64>,
+    pub score: f64,
+}
+
+/// One ranked entry x exit combination with an explained estimate.
+#[derive(Debug, Clone)]
+pub struct Combination {
+    pub entry_ip: String,
+    pub entry_port: u16,
+    pub colo: Option<String>,
+    pub entry_median_ms: f64,
+    pub exit_host: String,
+    pub exit_country: Option<String>,
+    pub exit_ip: Option<String>,
+    pub est_total_ms: f64,
+    pub score: f64,
+    pub bottleneck: String,
+}
+
+/// Combine top entries x top exits into ranked combinations.
+///
+/// Estimate model: the exit target matrix is measured from the user
+/// through the ProxyIP, so it already contains the user->ProxyIP leg
+/// (approximated by the exit TCP median). The combined route replaces
+/// that leg with user->entry, hence:
+///   est = entry_median + max(target_avg - exit_tcp, 15% of target_avg)
+/// This is an estimate for ranking, labelled as such in the UI; the
+/// acceptance metric remains the measured entry median.
+pub fn combine(entries: &[EntryCand], exits: &[ExitCand], top: usize) -> Vec<Combination> {
+    let mut out = Vec::new();
+    for e in entries.iter().take(10) {
+        for x in exits.iter().take(10) {
+            let Some(target_avg) = x.target_avg_ms else {
+                continue;
+            };
+            let exit_leg = (target_avg - x.tcp_median_ms.unwrap_or(0.0))
+                .max(target_avg * 0.15)
+                .max(5.0);
+            let est = e.median_ms + exit_leg;
+            let latency_part = 100.0 * (-est / 320.0).exp();
+            let score = (0.35 * e.score + 0.35 * x.score + 0.30 * latency_part).clamp(0.0, 100.0);
+            let bottleneck = if e.median_ms > exit_leg * 1.5 {
+                format!(
+                    "短板在入口段：入口中位数 {:.0}ms 占预估总延迟 {:.0}%，换更近入口收益最大",
+                    e.median_ms,
+                    e.median_ms / est * 100.0
+                )
+            } else if exit_leg > e.median_ms * 1.5 {
+                format!(
+                    "短板在出口段：出口到目标约 {:.0}ms 占预估总延迟 {:.0}%，换出口国家/ProxyIP 收益最大",
+                    exit_leg,
+                    exit_leg / est * 100.0
+                )
+            } else {
+                format!(
+                    "两段均衡：入口 {:.0}ms + 出口段 {:.0}ms，无明显短板",
+                    e.median_ms, exit_leg
+                )
+            };
+            out.push(Combination {
+                entry_ip: e.ip.clone(),
+                entry_port: e.port,
+                colo: e.colo.clone(),
+                entry_median_ms: e.median_ms,
+                exit_host: x.host.clone(),
+                exit_country: x.country.clone(),
+                exit_ip: x.exit_ip.clone(),
+                est_total_ms: est,
+                score,
+                bottleneck,
+            });
+        }
+    }
+    out.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    // Keep diversity: at most 2 combos per exit host in the top list.
+    let mut kept: Vec<Combination> = Vec::new();
+    for c in out {
+        let same_exit = kept.iter().filter(|k| k.exit_host == c.exit_host).count();
+        if same_exit < 2 {
+            kept.push(c);
+        }
+        if kept.len() >= top {
+            break;
+        }
+    }
+    kept
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -100,6 +241,73 @@ mod tests {
         assert_eq!(jitter(&[10.0]), Some(0.0));
         let j = jitter(&[10.0, 20.0]).unwrap();
         assert!((j - 5.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn exit_score_country_and_success() {
+        let sg = exit_score(Some(60.0), Some(150.0), 1.0, Some("SG"));
+        let hk = exit_score(Some(60.0), Some(150.0), 1.0, Some("HK"));
+        let dead = exit_score(None, None, 0.0, None);
+        assert!(sg > hk, "sg={sg} hk={hk}");
+        assert!(dead < 5.0);
+        assert!((0.0..=100.0).contains(&sg));
+    }
+
+    #[test]
+    fn combine_ranks_and_explains() {
+        let entries = vec![
+            EntryCand {
+                ip: "192.0.2.1".into(),
+                port: 443,
+                colo: Some("NRT".into()),
+                median_ms: 40.0,
+                score: 90.0,
+            },
+            EntryCand {
+                ip: "192.0.2.2".into(),
+                port: 443,
+                colo: Some("SIN".into()),
+                median_ms: 120.0,
+                score: 60.0,
+            },
+        ];
+        let exits = vec![
+            ExitCand {
+                host: "proxyip.sg.example".into(),
+                port: 443,
+                country: Some("SG".into()),
+                exit_ip: None,
+                tcp_median_ms: Some(60.0),
+                target_avg_ms: Some(160.0),
+                score: 85.0,
+            },
+            ExitCand {
+                host: "proxyip.us.example".into(),
+                port: 443,
+                country: Some("US".into()),
+                exit_ip: None,
+                tcp_median_ms: Some(180.0),
+                target_avg_ms: Some(420.0),
+                score: 50.0,
+            },
+            ExitCand {
+                host: "dead.example".into(),
+                port: 443,
+                country: None,
+                exit_ip: None,
+                tcp_median_ms: None,
+                target_avg_ms: None,
+                score: 0.0,
+            },
+        ];
+        let combos = combine(&entries, &exits, 5);
+        assert_eq!(combos.len(), 4);
+        assert_eq!(combos[0].entry_ip, "192.0.2.1");
+        assert_eq!(combos[0].exit_country.as_deref(), Some("SG"));
+        // est = 40 + (160-60) = 140
+        assert!((combos[0].est_total_ms - 140.0).abs() < 0.01);
+        assert!(combos[0].bottleneck.contains("出口段") || combos[0].bottleneck.contains("均衡"));
+        assert!(combine(&[], &exits, 5).is_empty());
     }
 
     #[test]
