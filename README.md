@@ -42,6 +42,17 @@ including the pitfalls hit on the way (uppercase `ADMIN`
 variable, placeholder-vs-value fields, manual subscription
 updates) and honest limits vs the self-hosted primary line.
 
+### [RouteForgeRs](RouteForgeRs/)
+
+Rust desktop tool (egui, single portable exe + SQLite) that finds the
+best Cloudflare **entry x exit** combination for a free backup line:
+entry IP scanning with colo detection, exit ProxyIP evaluation,
+combination ranking, config export and scheduled re-checks. It sells
+line diagnosis/optimization, not nodes. GUI-first; entry scan (G1)
+landed, export/exit/combination/monitor stages in progress. The app
+icon is generated from Rust code at build time, so the repo is
+text-only.
+
 ## Conventions
 
 - English folder and file names; READMEs in English.

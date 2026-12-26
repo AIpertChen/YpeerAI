@@ -1,0 +1,30 @@
+[package]
+name = "routeforgers"
+version = "0.2.0"
+edition = "2021"
+description = "RouteForgeRs - Cloudflare entry x exit route optimizer (diagnostics tool, no proxy service)"
+license = "MIT"
+
+[[bin]]
+name = "routeforgers"
+path = "src/main.rs"
+
+[dependencies]
+eframe = "0.32"
+egui = "0.32"
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "net", "io-util"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "0.26"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
+
+[dev-dependencies]
+rcgen = "0.13"

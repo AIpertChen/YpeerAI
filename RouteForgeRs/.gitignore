@@ -1,0 +1,17 @@
+/target
+*.db
+*.db-wal
+*.db-shm
+*.exe
+# secrets / credentials / node links: never commit
+*.pem
+*.key
+*.p12
+.env
+.env.*
+*secret*
+*credential*
+*token*
+vless-link*.txt
+vless-qr*.png
+subscription*.txt
