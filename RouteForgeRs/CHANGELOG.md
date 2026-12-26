@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.6.6 — executable renamed to camel case
+
+- The delivered Windows executable is now `RouteForgeRs.exe`
+  (camel case, matching the product name) instead of
+  `routeforgers.exe`. The `[[bin]]` target name carries the
+  casing, so builds produce the new name directly
+- The data file stays `routeforgers.db`, so existing history
+  databases keep working with no migration
+
 ## 0.6.5 — dynamic-fill consistency (field screenshot)
 
 - One progress-bar component for the top bar, per-page segmented

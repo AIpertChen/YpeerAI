@@ -13,7 +13,7 @@ not provide any proxy service.
 
 ## Status
 
-GUI-first development. Current stage **G5 + v0.6.5 polish** (entry + export + exit + combination + monitoring wired; feature-complete): native GUI
+GUI-first development. Current stage **G5 + v0.6.6 polish** (entry + export + exit + combination + monitoring wired; feature-complete): native GUI
 (egui/eframe, no WebView), five pages (Dashboard / Entry Scan / Exit Test /
 Combine / Config & Monitor), dark theme, SQLite-backed settings. Entry
 scanning is real; remaining data areas show clearly labelled sample data
@@ -32,7 +32,7 @@ until their stage wires in:
 
 ## Deliverable shape
 
-Exactly two files: one portable `routeforgers.exe` plus a
+Exactly two files: one portable `RouteForgeRs.exe` plus a
 `routeforgers.db` (SQLite) created next to it on first run. No installer,
 no config files (settings live in the database), no bundled fonts (a system
 CJK font is loaded at runtime; set `ROUTEFORGERS_FONT` to override).

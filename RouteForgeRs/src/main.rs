@@ -5,7 +5,7 @@
 //! nowhere on Windows (GUI-first tool); --db/--page still take effect.
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 //!
-//! Usage: routeforgers [--db <path>] [--page dashboard|entry|exit|combine|config] [--size WxH]\n       routeforgers --scan-entry [count] [--network <label>] [--db <path>]  (headless scan)
+//! Usage: RouteForgeRs [--db <path>] [--page dashboard|entry|exit|combine|config] [--size WxH]\n       RouteForgeRs --scan-entry [count] [--network <label>] [--db <path>]  (headless scan)
 
 mod app;
 mod engine;
@@ -74,13 +74,13 @@ fn parse_args() -> Args {
             }
             "--help" | "-h" => {
                 println!(
-                    "RouteForgeRs {}\n\nUsage: routeforgers [--db <path>] [--page dashboard|entry|exit|combine|config] [--size WxH]\n       routeforgers --scan-entry [count] [--network <label>] [--db <path>]  (headless scan)\n\nData file: routeforgers.db next to the executable (created on first run).",
+                    "RouteForgeRs {}\n\nUsage: RouteForgeRs [--db <path>] [--page dashboard|entry|exit|combine|config] [--size WxH]\n       RouteForgeRs --scan-entry [count] [--network <label>] [--db <path>]  (headless scan)\n\nData file: routeforgers.db next to the executable (created on first run).",
                     env!("CARGO_PKG_VERSION")
                 );
                 std::process::exit(0);
             }
             "--version" | "-V" => {
-                println!("routeforgers {}", env!("CARGO_PKG_VERSION"));
+                println!("RouteForgeRs {}", env!("CARGO_PKG_VERSION"));
                 std::process::exit(0);
             }
             other => {
