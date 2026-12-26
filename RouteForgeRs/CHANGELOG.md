@@ -1,5 +1,42 @@
 # Changelog
 
+## 0.6.5 — dynamic-fill consistency (field screenshot)
+
+- One progress-bar component for the top bar, per-page segmented
+  bars and the dashboard task card: same height (8), radius,
+  track colour and fill colours (violet = running, cyan = done).
+  Previously the top bar drew its own 10px bar
+- Top bar height arithmetic fixed (94 = margins + rows + gap);
+  the old 92-for-94 declaration left a dark band under the
+  progress row. Cancel button and data-file name get explicit
+  right-edge slots and can no longer clip past the panel padding;
+  the top progress bar width adapts to the window
+- Dashboard stat cards are equal height: fixed title/value/sub
+  slots, two-line subs truncate inside their slot instead of
+  stretching one card
+- Trend chart gets a padded plot area (title/date rows reserved,
+  y range padded 18% both ends); points no longer touch or clip
+  at the panel edges
+- Missing-glyph fix: checkmark/warning symbols rendered as boxes
+  under Microsoft YaHei; replaced with plain text everywhere
+- Entry funnel counts on entry + combine pages (coarse ok -> fine
+  -> verified -> WS ok -> dual-gate pass), so a scan ending with a
+  single combination candidate explains which layer filtered the
+  rest out. Combine pool rule (unchanged, now stated in the UI):
+  when any entry is verified, combinations use verified entries
+  only. With no verified+dual-pass entry the combine page says so
+  and lists next steps instead of dressing reference combos up as
+  recommendations
+- Alternate-port retest: entries whose TLS is reset on the primary
+  port for the verification SNI are retested on Cloudflare's other
+  HTTPS ports (8443/2053/2083/2087/2096); the first answering port
+  becomes the entry's port in results and export (field shape:
+  fast entries all reset on 443 for the user's own domain, only a
+  slow one passed). Mock testbed gains alt-port rescue/dead cases
+- SNI-interference diagnosis banner when at least half of fine
+  probes TLS-reset: suggests the www.cloudflare.com control test,
+  alternate ports (automatic), or another domain/time window
+
 ## 0.6.4 — local mock testbed + websocket handshake probe
 
 - WebSocket upgrade probe (v0.6.4): after TLS+HTTP verification

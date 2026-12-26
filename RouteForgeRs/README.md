@@ -13,7 +13,7 @@ not provide any proxy service.
 
 ## Status
 
-GUI-first development. Current stage **G5 + v0.6.4 polish** (entry + export + exit + combination + monitoring wired; feature-complete): native GUI
+GUI-first development. Current stage **G5 + v0.6.5 polish** (entry + export + exit + combination + monitoring wired; feature-complete): native GUI
 (egui/eframe, no WebView), five pages (Dashboard / Entry Scan / Exit Test /
 Combine / Config & Monitor), dark theme, SQLite-backed settings. Entry
 scanning is real; remaining data areas show clearly labelled sample data

@@ -33,6 +33,12 @@ const TLS_TIMEOUT: Duration = Duration::from_secs(8);
 const DOWNLOAD_BYTES: usize = 1_000_000;
 const DOWNLOAD_MAX_TIME: Duration = Duration::from_secs(5);
 const SPEED_HOST: &str = "speed.cloudflare.com";
+/// Cloudflare alternate HTTPS ports. Field evidence 2026-12-26: for
+/// the user's own domain SNI, fast entries were TLS-reset on 443
+/// while a slow one occasionally passed — SNI interference is often
+/// port-specific, so reset entries get retested on these ports and
+/// the working port becomes the entry's port (results + export).
+pub const ALT_HTTPS_PORTS: [u16; 5] = [8443, 2053, 2083, 2087, 2096];
 
 /// One candidate entry IP to probe.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -75,6 +81,11 @@ pub struct EntryMeasurement {
     /// True once TLS/trace/download fine measurement has run.
     #[serde(default)]
     pub fine_done: bool,
+    /// Verification only passed on an alternate HTTPS port after the
+    /// primary port was reset (v0.6.5); `port` already holds the
+    /// working port, this flags why it is not 443.
+    #[serde(default)]
+    pub alt_port_used: bool,
     #[serde(default)]
     pub error: Option<String>,
 }
@@ -97,6 +108,7 @@ impl EntryMeasurement {
             colo: None,
             score: None,
             fine_done: false,
+            alt_port_used: false,
             error: Some(msg),
         }
     }
@@ -685,6 +697,7 @@ pub async fn probe_tcp(candidate: EntryCandidate) -> EntryMeasurement {
         colo: None,
         score: None,
         fine_done: false,
+        alt_port_used: false,
         error: None,
     };
     m.recompute_score();
@@ -695,7 +708,15 @@ pub async fn probe_tcp(candidate: EntryCandidate) -> EntryMeasurement {
 /// bounded download-speed test on the speed host. Partial failures keep
 /// whatever succeeded; the first error is recorded.
 pub async fn probe_fine(m: EntryMeasurement, test_host: &str) -> EntryMeasurement {
-    probe_fine_with(&tls_connector(), m, test_host, TLS_TIMEOUT, true).await
+    probe_fine_with(
+        &tls_connector(),
+        m,
+        test_host,
+        TLS_TIMEOUT,
+        true,
+        &ALT_HTTPS_PORTS,
+    )
+    .await
 }
 
 /// Fine probe with injectable connector/timeout so the local mock
@@ -707,6 +728,7 @@ async fn probe_fine_with(
     test_host: &str,
     timeout: Duration,
     do_download: bool,
+    alt_ports: &[u16],
 ) -> EntryMeasurement {
     m.fine_done = true;
     let Ok(ip) = m.ip.parse::<IpAddr>() else {
@@ -769,6 +791,49 @@ async fn probe_fine_with(
                 Err(_) => {
                     m.error = Some(e);
                 }
+            }
+        }
+    }
+    // Alternate-port retest (v0.6.5): primary port TLS-reset (or
+    // garbage instead of TLS) for this SNI does not mean the entry
+    // is dead — interference is often 443-specific. Try the other
+    // Cloudflare HTTPS ports; the first that answers becomes the
+    // entry's port for results, scoring and export. Timeout is not
+    // retried across ports (would multiply worst-case scan time).
+    if !m.http_ok
+        && m.error
+            .as_deref()
+            .is_some_and(|e| e.contains("reset") || e.contains("tls-invalid-data"))
+    {
+        let alt_timeout = timeout.min(Duration::from_secs(3));
+        for &alt in alt_ports {
+            if alt == m.port {
+                continue;
+            }
+            if let Ok((status, body, tls_ms)) = https_get_via_ip_with(
+                connector,
+                ip,
+                alt,
+                test_host,
+                "/cdn-cgi/trace",
+                65536,
+                alt_timeout,
+            )
+            .await
+            {
+                m.port = alt;
+                m.alt_port_used = true;
+                m.tls_ms = Some(tls_ms);
+                m.http_ok = true;
+                m.colo = parse_trace_colo(&String::from_utf8_lossy(&body));
+                m.error = if status == 200 && m.colo.is_some() {
+                    None
+                } else if status == 200 {
+                    Some("trace:no-colo".to_string())
+                } else {
+                    Some(format!("trace:http-{status}"))
+                };
+                break;
             }
         }
     }

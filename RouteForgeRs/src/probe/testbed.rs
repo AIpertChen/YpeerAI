@@ -185,6 +185,7 @@ fn candidate(port: u16) -> EntryMeasurement {
         colo: None,
         score: None,
         fine_done: false,
+        alt_port_used: false,
         error: None,
     }
 }
@@ -197,6 +198,7 @@ async fn run_fine(behavior: Behavior) -> (EntryMeasurement, Arc<AtomicUsize>) {
         HOST,
         SHORT,
         false, // download leg is covered by the existing TLS mock test
+        &[],   // alt-port retest has its own two-mock test below
     )
     .await;
     (m, mock.connections)
@@ -369,4 +371,50 @@ fn export_primary_matrix() {
     assert!(ws_unknown.export_primary(false));
     assert!(!unverified_fast.export_primary(false));
     assert!(!tail_fail.export_primary(false));
+}
+
+#[tokio::test]
+async fn alt_port_retest_rescues_reset_entry() {
+    // Field shape 2026-12-26: primary port TLS dies for this SNI
+    // (garbage/reset class), an alternate HTTPS port answers fine.
+    // The entry must come back verified on the alternate port, WS
+    // probed there too, and export-primary on that port.
+    let primary = start_mock(Behavior::TlsGarbage).await;
+    let alt = start_mock(Behavior::Good).await;
+    // Both mocks share the hostname; connector must trust the alt
+    // cert (primary never completes TLS, so its cert is unused).
+    let m = probe_fine_with(
+        &alt.connector,
+        candidate(primary.port),
+        HOST,
+        SHORT,
+        false,
+        &[alt.port],
+    )
+    .await;
+    assert!(m.verified(), "error={:?}", m.error);
+    assert_eq!(m.port, alt.port, "working port becomes the entry port");
+    assert!(m.alt_port_used);
+    assert_eq!(m.colo.as_deref(), Some("SIN"));
+    assert_eq!(m.ws_ok, Some(true), "WS probed on the alt port");
+    assert!(m.export_primary(true));
+}
+
+#[tokio::test]
+async fn alt_port_all_dead_stays_unverified() {
+    let primary = start_mock(Behavior::TlsGarbage).await;
+    let alt = start_mock(Behavior::TlsGarbage).await;
+    let m = probe_fine_with(
+        &alt.connector,
+        candidate(primary.port),
+        HOST,
+        SHORT,
+        false,
+        &[alt.port],
+    )
+    .await;
+    assert!(!m.verified());
+    assert_eq!(m.port, primary.port, "port unchanged when nothing works");
+    assert!(!m.alt_port_used);
+    assert!(!m.export_primary(false));
 }

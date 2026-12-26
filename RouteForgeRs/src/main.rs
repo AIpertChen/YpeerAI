@@ -205,7 +205,7 @@ fn headless_scan(store: store::DbHandle, count: usize, network_label: String) ->
                     );
                     if engine::acceptance_pass(ms, s.best_p95_ms) {
                         println!(
-                            "验收：中位数 {ms:.1}ms ≤130 且 p95 <300，双达标 ✓（以本机网络为准）"
+                            "验收：中位数 {ms:.1}ms ≤130 且 p95 <300，双达标（以本机网络为准）"
                         );
                     } else {
                         println!("验收：未达标（须中位数≤130 且 p95<300，以本机网络为准）");

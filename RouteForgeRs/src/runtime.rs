@@ -352,7 +352,7 @@ async fn run_entry_scan(
                             tcp_samples_ms: vec![], sample_errors: vec![],
                             tcp_median_ms: None, tcp_p95_ms: None, jitter_ms: None,
                             tls_ms: None, http_ok: false, ws_ok: None, ws_error: None, download_mbps: None, colo: None,
-                            score: None, fine_done: false,
+                            score: None, fine_done: false, alt_port_used: false,
                             error: Some("cancelled".to_string()),
                         };
                     }

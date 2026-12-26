@@ -221,7 +221,7 @@ pub fn combine(entries: &[EntryCand], exits: &[ExitCand], top: usize) -> Vec<Com
             // Top-1 recommendation, whatever its rank.
             let warning = if est > 500.0 {
                 format!(
-                    "⚠ 出口段异常慢（约 {exit_leg:.0}ms），预估总延迟 {est:.0}ms，不建议使用；先换出口国家/ProxyIP 或检查目标站可达性。"
+                    "注意：出口段异常慢（约 {exit_leg:.0}ms），预估总延迟 {est:.0}ms，不建议使用；先换出口国家/ProxyIP 或检查目标站可达性。"
                 )
             } else {
                 String::new()

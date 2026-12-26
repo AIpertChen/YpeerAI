@@ -41,6 +41,11 @@ mod token {
     pub const CTRL_H: f32 = 32.0;
     pub const NAV_ITEM_H: f32 = 58.0;
     pub const ROW_H: f32 = 28.0;
+    // One progress-bar geometry everywhere (top bar, segmented bars,
+    // dashboard task card): same height/radius/track/fill (v0.6.5).
+    pub const PROGRESS_H: f32 = 8.0;
+    pub const PROGRESS_RADIUS: f32 = 4.0;
+    pub const PROGRESS_TRACK: Color32 = Color32::from_rgb(0x23, 0x2C, 0x58);
     // Colors: layered blue-violet backgrounds, cyan/violet neon accents
     pub const BG_APP: Color32 = Color32::from_rgb(0x0E, 0x12, 0x2C);
     pub const BG_PANEL: Color32 = Color32::from_rgb(0x13, 0x18, 0x38);
@@ -434,6 +439,7 @@ impl RouteForgeApp {
                         colo: r.colo,
                         score: r.score,
                         fine_done: r.tls_ms.is_some() || r.error.is_some(),
+                        alt_port_used: r.port != 443,
                         error: r.error,
                     })
                     .collect();
@@ -666,7 +672,7 @@ impl RouteForgeApp {
                 Ok(JobEvent::Finished(summary)) => {
                     let verdict = match summary.best_median_ms {
                         Some(ms) if crate::engine::acceptance_pass(ms, summary.best_p95_ms) => {
-                            format!("最优中位数 {ms:.0}ms ≤130 且 p95 <300，双达标 ✓")
+                            format!("最优中位数 {ms:.0}ms ≤130 且 p95 <300，双达标")
                         }
                         Some(ms) => {
                             format!("最优中位数 {ms:.0}ms，未达标（须中位数≤130 且 p95<300）")
@@ -1043,7 +1049,7 @@ impl RouteForgeApp {
             entries.len(),
             exits.len(),
             if best_est.is_some_and(|v| v > 500.0) {
-                " · ⚠ 当前最优预估仍 >500ms，出口段异常慢，不建议使用"
+                " · 注意：当前最优预估仍 >500ms，出口段异常慢，不建议使用"
             } else {
                 ""
             }
@@ -1277,7 +1283,9 @@ fn design_visuals() -> egui::Visuals {
         spread: 0,
         color: Color32::from_black_alpha(140),
     };
-    visuals.window_shadow = shadow;
+    // Panels must not cast the window shadow: offset+blur painted a
+    // thick black band under the menu/top bars (v0.6.5 field shot).
+    visuals.window_shadow = egui::Shadow::NONE;
     visuals.popup_shadow = shadow;
     // Widget states: rest / hover / pressed / open, clearly separated.
     // Menu buttons, popup items, checkboxes, selectable labels, sliders
@@ -1374,6 +1382,91 @@ fn section_title(ui: &mut egui::Ui, text: &str) {
             .font(heading_font(FONT_SECTION))
             .color(TEXT),
     );
+}
+
+/// Entry funnel counts (v0.6.5): where candidates drop out, so a
+/// scan that ends with one usable entry explains itself instead of
+/// looking like "nothing found".
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Funnel {
+    coarse_ok: usize,
+    fine: usize,
+    verified: usize,
+    ws_ok: usize,
+    dual_pass: usize,
+    verified_dual: usize,
+    tls_reset: usize,
+}
+
+fn entry_funnel(rows: &[EntryMeasurement]) -> Funnel {
+    let mut f = Funnel::default();
+    for m in rows {
+        if m.tcp_median_ms.is_some() {
+            f.coarse_ok += 1;
+        }
+        if m.fine_done {
+            f.fine += 1;
+        }
+        if m.verified() {
+            f.verified += 1;
+        }
+        if m.ws_ok == Some(true) {
+            f.ws_ok += 1;
+        }
+        if m.acceptance_pass() {
+            f.dual_pass += 1;
+        }
+        if m.verified() && m.acceptance_pass() {
+            f.verified_dual += 1;
+        }
+        if m.fine_done && !m.verified() && m.error.as_deref().is_some_and(|e| e.contains("reset")) {
+            f.tls_reset += 1;
+        }
+    }
+    f
+}
+
+impl Funnel {
+    fn line(&self) -> String {
+        format!(
+            "漏斗：粗筛可用 {} → 精测 {} → 已验证 {} → WS 通过 {} → 双达标 {}（已验证+双达标 {}）",
+            self.coarse_ok,
+            self.fine,
+            self.verified,
+            self.ws_ok,
+            self.dual_pass,
+            self.verified_dual
+        )
+    }
+
+    /// SNI-interference diagnosis: most fine probes TLS-reset for
+    /// this verification host (field shape 2026-12-26: fast entries
+    /// all reset, only a slow one passed).
+    fn reset_diagnosis(&self, host: &str) -> Option<String> {
+        if self.fine >= 10 && self.tls_reset * 2 >= self.fine {
+            Some(format!(
+                "诊断：精测 {} 个里 {} 个 TLS 被重置，验证域名 {host} 的 SNI 疑似被干扰（快入口全灭、慢入口偶通是典型形状）。已自动复测备用端口 8443/2053/2083/2087/2096；仍不行可换 www.cloudflare.com 对照验证（通则坐实域名 SNI 问题），或换域名/换时段重扫。",
+                self.fine, self.tls_reset
+            ))
+        } else {
+            None
+        }
+    }
+}
+
+/// Amber guidance banner (next steps / diagnosis), full width.
+fn warn_banner(ui: &mut egui::Ui, text: &str) {
+    let width = ui.available_width();
+    egui::Frame::new()
+        .fill(WARN_BG)
+        .stroke(egui::Stroke::new(1.0_f32, WARN_BORDER))
+        .corner_radius(egui::CornerRadius::same(RADIUS_CTRL))
+        .inner_margin(egui::Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.set_min_width(width - 24.0);
+            ui.label(RichText::new(text).size(14.0).color(WARN));
+        });
+    ui.add_space(SP3);
 }
 
 fn sample_banner(ui: &mut egui::Ui, text: &str) {
@@ -1498,6 +1591,23 @@ fn form_label(ui: &mut egui::Ui, width: f32, text: &str) {
     );
 }
 
+/// The single progress-bar component (v0.6.5): top bar, per-page
+/// segmented bars and the dashboard task card all render through here,
+/// so height, radius, track and fill never drift apart again.
+fn progress_bar(ui: &mut egui::Ui, width: f32, fraction: f32, fill: Color32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, PROGRESS_H), egui::Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, PROGRESS_RADIUS, PROGRESS_TRACK);
+    let frac = fraction.clamp(0.0, 1.0);
+    if frac > 0.0 {
+        let fill_rect = egui::Rect::from_min_size(
+            rect.min,
+            egui::vec2((rect.width() * frac).max(PROGRESS_H), rect.height()),
+        );
+        painter.rect_filled(fill_rect, PROGRESS_RADIUS, fill);
+    }
+}
+
 fn segmented_progress(ui: &mut egui::Ui, phases: &[PhaseState], current: usize) {
     if phases.is_empty() {
         return;
@@ -1523,7 +1633,7 @@ fn segmented_progress(ui: &mut egui::Ui, phases: &[PhaseState], current: usize) 
                     ui.label(
                         RichText::new(format!(
                             "{}{}",
-                            if done_phase { "✓ " } else { "" },
+                            if done_phase { "已完成 · " } else { "" },
                             phase.label
                         ))
                         .size(13.5)
@@ -1548,18 +1658,8 @@ fn segmented_progress(ui: &mut egui::Ui, phases: &[PhaseState], current: usize) 
                     });
                 });
                 ui.add_space(SP1);
-                let (rect, _) =
-                    ui.allocate_exact_size(egui::vec2(seg_w, 8.0), egui::Sense::hover());
-                let painter = ui.painter();
-                painter.rect_filled(rect, 4.0, BG_INPUT);
                 let frac = if done_phase { 1.0 } else { phase.fraction() };
-                if frac > 0.0 {
-                    let fill = egui::Rect::from_min_size(
-                        rect.min,
-                        egui::vec2((rect.width() * frac).max(8.0), rect.height()),
-                    );
-                    painter.rect_filled(fill, 4.0, bar_color);
-                }
+                progress_bar(ui, seg_w, frac, bar_color);
             });
         }
     });
@@ -1573,9 +1673,17 @@ fn stat_card(ui: &mut egui::Ui, title: &str, value: &str, sub: &str, accent: Col
         .inner_margin(egui::Margin::same(PANEL_PAD))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.set_min_height(76.0);
+            // Equal-height cards (v0.6.5): fixed title/value/sub slots,
+            // so a two-line sub never stretches one card taller.
+            ui.set_min_height(92.0);
             ui.vertical(|ui| {
-                ui.label(RichText::new(title).size(13.0).color(TEXT_MUTED));
+                ui.allocate_ui_with_layout(
+                    egui::vec2(ui.available_width(), 16.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.label(RichText::new(title).size(13.0).color(TEXT_MUTED));
+                    },
+                );
                 ui.add_space(SP2);
                 // Fixed-height value slot: big numbers share one baseline
                 // across cards regardless of glyph shape.
@@ -1591,7 +1699,18 @@ fn stat_card(ui: &mut egui::Ui, title: &str, value: &str, sub: &str, accent: Col
                     },
                 );
                 ui.add_space(SP1);
-                ui.label(RichText::new(sub).size(FONT_SMALL).color(TEXT_MUTED));
+                // Fixed two-line sub slot with truncation: same height
+                // whether the sub is one line or two.
+                ui.allocate_ui_with_layout(
+                    egui::vec2(ui.available_width(), 30.0),
+                    Layout::left_to_right(Align::Min),
+                    |ui| {
+                        ui.add(
+                            egui::Label::new(RichText::new(sub).size(FONT_SMALL).color(TEXT_MUTED))
+                                .truncate(),
+                        );
+                    },
+                );
             });
         });
 }
@@ -1653,7 +1772,7 @@ fn entry_row_strings(rank: usize, m: &EntryMeasurement) -> [String; 9] {
         download,
         colo,
         match m.score {
-            Some(s) if m.acceptance_pass() => format!("{s:.0} ✓"),
+            Some(s) if m.acceptance_pass() => format!("{s:.0} 达标"),
             Some(s) => format!("{s:.0} 未达标"),
             None => "—".to_string(),
         },
@@ -1810,7 +1929,14 @@ impl RouteForgeApp {
                     .show(ctx, |ui| {
                         ui.set_min_width(320.0);
                         let rows = [
-                            ("入口", format!("{}:{}", m.ip, m.port)),
+                            (
+                                "入口",
+                                if m.alt_port_used {
+                                    format!("{}:{}（备用端口，443 被重置后复测通过）", m.ip, m.port)
+                                } else {
+                                    format!("{}:{}", m.ip, m.port)
+                                },
+                            ),
                             ("落地 colo", m.colo.clone().unwrap_or_else(|| "UNK".into())),
                             (
                                 "已验证",
@@ -1950,7 +2076,6 @@ impl RouteForgeApp {
     /// logic as the page buttons; page bodies stay data-first.
     fn menu_bar(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("menu_bar")
-            .exact_height(36.0)
             .frame(
                 egui::Frame::new()
                     .fill(BG_PANEL)
@@ -2147,8 +2272,10 @@ impl RouteForgeApp {
     }
 
     fn top_bar(&mut self, ctx: &egui::Context) {
+        // No exact_height: declaring one (92/94) while the frame adds
+        // its own margins left an unpainted black band under the
+        // panel (v0.6.5 field shot). Let the panel size to content.
         egui::TopBottomPanel::top("status_bar")
-            .exact_height(92.0)
             .frame(
                 egui::Frame::new()
                     .fill(BG_PANEL)
@@ -2156,153 +2283,139 @@ impl RouteForgeApp {
                     .stroke(egui::Stroke::new(1.0_f32, BORDER_SOFT)),
             )
             .show(ctx, |ui| {
+                let row_w = ui.available_width();
+                // Row 1: brand / network / baseline / last scan, with the
+                // data-file name pinned inside the right padding. The
+                // right item gets an explicit remaining-width slot so it
+                // can never spill past the panel edge (v0.6.5).
                 ui.allocate_ui_with_layout(
-                    egui::vec2(ui.available_width(), 36.0),
+                    egui::vec2(row_w, 36.0),
                     Layout::left_to_right(Align::Center),
                     |ui| {
-                        ui.horizontal_centered(|ui| {
-                            ui.label(
-                                RichText::new("RouteForgeRs")
-                                    .font(heading_font(21.0))
-                                    .color(ACCENT),
-                            );
-                            ui.add_space(SP2);
-                            ui.separator();
-                            ui.add_space(SP2);
-                            ui.label(RichText::new("当前网络").size(13.5).color(TEXT_MUTED));
-                            let resp = ui.add_sized(
-                                [208.0, CTRL_H],
-                                egui::TextEdit::singleline(&mut self.settings.network_label)
-                                    .hint_text("如：家里宽带 / 办公网络")
-                                    .vertical_align(Align::Center),
-                            );
-                            if resp.lost_focus() {
-                                self.save_settings();
-                            }
-                            ui.add_space(SP2);
-                            ui.separator();
-                            ui.add_space(SP2);
-                            let baseline = self
-                                .latest_run
-                                .as_ref()
-                                .and_then(|r| r.best_tcp_median_ms)
-                                .map(|ms| format!("{ms:.0} ms"))
-                                .unwrap_or_else(|| "暂无".to_string());
-                            ui.label(RichText::new("基线延迟").size(13.5).color(TEXT_MUTED));
-                            ui.label(RichText::new(baseline).size(15.0).strong().color(TEXT));
-                            ui.add_space(SP2);
-                            ui.separator();
-                            ui.add_space(SP2);
-                            let last = self
-                                .latest_run
-                                .as_ref()
-                                .map(|r| r.started_at.clone())
-                                .unwrap_or_else(|| "暂无".to_string());
-                            ui.label(RichText::new("最近扫描").size(13.5).color(TEXT_MUTED));
-                            ui.label(RichText::new(last).size(15.0).strong().color(TEXT));
-                            // Right-aligned data-file name (full path on hover).
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                let name = self
-                                    .store
-                                    .path
-                                    .file_name()
-                                    .map(|n| n.to_string_lossy().into_owned())
-                                    .unwrap_or_default();
-                                ui.label(
-                                    RichText::new(format!("数据文件 {name}"))
-                                        .size(FONT_SMALL)
-                                        .color(TEXT_FAINT),
-                                )
+                        ui.label(
+                            RichText::new("RouteForgeRs")
+                                .font(heading_font(21.0))
+                                .color(ACCENT),
+                        );
+                        ui.add_space(SP2);
+                        ui.separator();
+                        ui.add_space(SP2);
+                        ui.label(RichText::new("当前网络").size(13.5).color(TEXT_MUTED));
+                        let resp = ui.add_sized(
+                            [208.0, CTRL_H],
+                            egui::TextEdit::singleline(&mut self.settings.network_label)
+                                .hint_text("如：家里宽带 / 办公网络")
+                                .vertical_align(Align::Center),
+                        );
+                        if resp.lost_focus() {
+                            self.save_settings();
+                        }
+                        ui.add_space(SP2);
+                        ui.separator();
+                        ui.add_space(SP2);
+                        let baseline = self
+                            .latest_run
+                            .as_ref()
+                            .and_then(|r| r.best_tcp_median_ms)
+                            .map(|ms| format!("{ms:.0} ms"))
+                            .unwrap_or_else(|| "暂无".to_string());
+                        ui.label(RichText::new("基线延迟").size(13.5).color(TEXT_MUTED));
+                        ui.label(RichText::new(baseline).size(15.0).strong().color(TEXT));
+                        ui.add_space(SP2);
+                        ui.separator();
+                        ui.add_space(SP2);
+                        let last = self
+                            .latest_run
+                            .as_ref()
+                            .map(|r| r.started_at.clone())
+                            .unwrap_or_else(|| "暂无".to_string());
+                        ui.label(RichText::new("最近扫描").size(13.5).color(TEXT_MUTED));
+                        ui.label(RichText::new(last).size(15.0).strong().color(TEXT));
+                        // Right-aligned data-file name (full path on hover),
+                        // hidden on narrow windows instead of clipping.
+                        if row_w > 1080.0 {
+                            let name = self
+                                .store
+                                .path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_default();
+                            let text = format!("数据文件 {name}");
+                            let text_w = 7.0 * text.chars().count() as f32 + 24.0;
+                            let gap = (ui.available_width() - text_w).max(SP2);
+                            ui.add_space(gap);
+                            ui.label(RichText::new(text).size(FONT_SMALL).color(TEXT_FAINT))
                                 .on_hover_text(self.store.path.display().to_string());
-                            });
-                        });
+                        }
                     },
                 );
                 ui.add_space(SP2);
-                // Global task progress: visible on every page.
+                // Row 2: global task progress, visible on every page.
+                // Same progress_bar component as the segmented bars;
+                // width adapts, cancel button owns a fixed right slot.
                 ui.allocate_ui_with_layout(
-                    egui::vec2(ui.available_width(), 30.0),
+                    egui::vec2(row_w, 30.0),
                     Layout::left_to_right(Align::Center),
-                    |ui| {
-                        ui.horizontal_centered(|ui| match &self.task {
-                            Some(task) => {
-                                let phase = task.phases.get(task.current);
-                                let phase_label =
-                                    phase.map(|p| p.label.clone()).unwrap_or_default();
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{} · {}",
-                                        task.kind.label(),
-                                        phase_label
-                                    ))
+                    |ui| match &self.task {
+                        Some(task) => {
+                            let phase = task.phases.get(task.current);
+                            let phase_label = phase.map(|p| p.label.clone()).unwrap_or_default();
+                            ui.label(
+                                RichText::new(format!("{} · {}", task.kind.label(), phase_label))
                                     .size(13.5)
                                     .strong()
                                     .color(ACCENT),
-                                );
-                                ui.add_space(SP2);
-                                let bar_w = 360.0;
-                                let (rect, _) = ui.allocate_exact_size(
-                                    egui::vec2(bar_w, 10.0),
-                                    egui::Sense::hover(),
-                                );
-                                let painter = ui.painter();
-                                painter.rect_filled(rect, 5.0, BG_INPUT);
-                                if task.overall > 0.0 {
-                                    let fill = egui::Rect::from_min_size(
-                                        rect.min,
-                                        egui::vec2(
-                                            (rect.width() * task.overall).max(10.0),
-                                            rect.height(),
-                                        ),
-                                    );
-                                    painter.rect_filled(fill, 5.0, ACCENT2);
-                                }
-                                ui.add_space(SP2);
-                                let counts = phase
-                                    .map(|p| {
-                                        if p.total > 0 {
-                                            format!("{}/{}", p.done, p.total)
-                                        } else {
-                                            "准备中".to_string()
-                                        }
-                                    })
-                                    .unwrap_or_default();
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{:.0}% · {} · {}",
-                                        task.overall * 100.0,
-                                        counts,
-                                        task.eta_text()
-                                    ))
-                                    .size(13.0)
-                                    .color(TEXT_MUTED),
-                                );
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if ui
-                                        .add_enabled(
-                                            self.scan_state == ScanState::Running,
-                                            egui::Button::new(RichText::new("取消任务").size(13.5))
-                                                .corner_radius(egui::CornerRadius::same(8))
-                                                .min_size(egui::vec2(88.0, 30.0)),
-                                        )
-                                        .clicked()
-                                    {
-                                        self.cancel_job();
-                                    }
-                                });
-                            }
-                            None => {
-                                ui.label(
-                                    RichText::new(if self.last_task_note.is_empty() {
-                                        "空闲 · 暂无运行任务".to_string()
+                            );
+                            ui.add_space(SP3);
+                            let bar_w = (row_w * 0.30).clamp(180.0, 420.0);
+                            progress_bar(ui, bar_w, task.overall, ACCENT2);
+                            ui.add_space(SP3);
+                            let counts = phase
+                                .map(|p| {
+                                    if p.total > 0 {
+                                        format!("{}/{}", p.done, p.total)
                                     } else {
-                                        format!("空闲 · 最近完成：{}", self.last_task_note)
-                                    })
-                                    .size(13.0)
-                                    .color(TEXT_FAINT),
-                                );
+                                        "准备中".to_string()
+                                    }
+                                })
+                                .unwrap_or_default();
+                            ui.label(
+                                RichText::new(format!(
+                                    "{:.0}% · {} · {}",
+                                    task.overall * 100.0,
+                                    counts,
+                                    task.eta_text()
+                                ))
+                                .size(13.0)
+                                .color(TEXT_MUTED),
+                            );
+                            // Cancel: explicit remaining-width slot,
+                            // button fully inside the panel padding.
+                            let gap = (ui.available_width() - 88.0).max(SP2);
+                            ui.add_space(gap);
+                            if ui
+                                .add_enabled(
+                                    self.scan_state == ScanState::Running,
+                                    egui::Button::new(RichText::new("取消任务").size(13.5))
+                                        .corner_radius(egui::CornerRadius::same(8))
+                                        .min_size(egui::vec2(88.0, 30.0)),
+                                )
+                                .clicked()
+                            {
+                                self.cancel_job();
                             }
-                        });
+                        }
+                        None => {
+                            ui.label(
+                                RichText::new(if self.last_task_note.is_empty() {
+                                    "空闲 · 暂无运行任务".to_string()
+                                } else {
+                                    format!("空闲 · 最近完成：{}", self.last_task_note)
+                                })
+                                .size(13.0)
+                                .color(TEXT_FAINT),
+                            );
+                        }
                     },
                 );
             });
@@ -2411,11 +2524,19 @@ impl RouteForgeApp {
             None
         } else {
             let median = self
-                .last_summary
-                .as_ref()
-                .and_then(|s| s.best_median_ms)
+                .entry_rows
+                .iter()
+                .find(|m| m.verified() && m.acceptance_pass())
+                .and_then(|m| m.tcp_median_ms)
+                .or_else(|| self.last_summary.as_ref().and_then(|s| s.best_median_ms))
                 .or_else(|| self.latest_run.as_ref().and_then(|r| r.best_tcp_median_ms));
-            match (median, self.entry_rows.first()) {
+            let best_row = self
+                .entry_rows
+                .iter()
+                .find(|m| m.verified() && m.acceptance_pass())
+                .or_else(|| self.entry_rows.iter().find(|m| m.verified()))
+                .or_else(|| self.entry_rows.first());
+            match (median, best_row) {
                 (Some(ms), Some(best)) => Some((
                     format!("{ms:.0} ms"),
                     format!(
@@ -2430,7 +2551,7 @@ impl RouteForgeApp {
                             .map(|v| format!("{v:.0}ms"))
                             .unwrap_or_else(|| "暂无".to_string()),
                         if best.acceptance_pass() {
-                            "双达标 ✓（中位数≤130 且 p95<300）"
+                            "双达标（中位数≤130 且 p95<300）"
                         } else {
                             "未达标（须中位数≤130 且 p95<300）"
                         }
@@ -2598,12 +2719,18 @@ impl RouteForgeApp {
         panel(ui, |ui| {
             let width = ui.available_width();
             let (rect, _resp) =
-                ui.allocate_exact_size(egui::vec2(width, 270.0), egui::Sense::hover());
+                ui.allocate_exact_size(egui::vec2(width, 252.0), egui::Sense::hover());
             let painter = ui.painter_at(rect);
-            for i in 1..4 {
-                let y = rect.top() + rect.height() * i as f32 / 4.0;
+            // Plot area with real padding (v0.6.5): title row on top,
+            // date labels at the bottom, points never touch an edge.
+            let plot = egui::Rect::from_min_max(
+                rect.left_top() + egui::vec2(16.0, 36.0),
+                rect.right_bottom() + egui::vec2(-16.0, -30.0),
+            );
+            for i in 0..=4 {
+                let y = plot.top() + plot.height() * i as f32 / 4.0;
                 painter.line_segment(
-                    [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)],
+                    [egui::pos2(plot.left(), y), egui::pos2(plot.right(), y)],
                     egui::Stroke::new(1.0_f32, BORDER_SOFT),
                 );
             }
@@ -2611,14 +2738,18 @@ impl RouteForgeApp {
                 let values: Vec<f64> = series.iter().map(|(_, v)| *v).collect();
                 let min = values.iter().cloned().fold(f64::MAX, f64::min);
                 let max = values.iter().cloned().fold(f64::MIN, f64::max);
-                let span = (max - min).max(10.0);
+                // Y range padded 18% both ends so extremes keep clear
+                // of the plot edges instead of sitting on them.
+                let raw_span = (max - min).max(10.0);
+                let pad_min = min - raw_span * 0.18;
+                let span = raw_span * 1.36;
                 let pts_raw: Vec<(f32, f32)> = values
                     .iter()
                     .enumerate()
                     .map(|(i, v)| {
                         (
                             i as f32 / (values.len() - 1) as f32,
-                            1.0 - ((v - min) / span) as f32,
+                            1.0 - ((v - pad_min) / span) as f32,
                         )
                     })
                     .collect();
@@ -2626,8 +2757,8 @@ impl RouteForgeApp {
                     .iter()
                     .map(|(x, y)| {
                         egui::pos2(
-                            rect.left() + 12.0 + x * (rect.width() - 24.0),
-                            rect.top() + 18.0 + y * (rect.height() - 44.0),
+                            plot.left() + x * plot.width(),
+                            plot.top() + y * plot.height(),
                         )
                     })
                     .collect();
@@ -2840,6 +2971,19 @@ impl RouteForgeApp {
             self.status_note = "参数已保存到 SQLite".to_string();
         }
         ui.add_space(SP3);
+        if !self.showing_sample && !self.entry_rows.is_empty() {
+            let funnel = entry_funnel(&self.entry_rows);
+            ui.label(
+                RichText::new(funnel.line())
+                    .size(13.5)
+                    .strong()
+                    .color(ACCENT),
+            );
+            ui.add_space(SP2);
+            if let Some(diag) = funnel.reset_diagnosis(&self.settings.test_host) {
+                warn_banner(ui, &diag);
+            }
+        }
         ui.horizontal(|ui| {
             section_title(ui, "入口排名");
             ui.add_space(SP3);
@@ -2871,8 +3015,8 @@ impl RouteForgeApp {
             ("TCP 中位", 124.0, Align::Max),
             ("TCP p95", 124.0, Align::Max),
             ("TLS", 112.0, Align::Max),
-            ("下载", 132.0, Align::Max),
-            ("落地", 72.0, Align::Center),
+            ("下载", 104.0, Align::Max),
+            ("落地", 108.0, Align::Center),
             ("评分", 92.0, Align::Center),
         ];
         let base_total: f32 = spec.iter().map(|c| c.1).sum();
@@ -3494,6 +3638,25 @@ impl RouteForgeApp {
             }
         });
         ui.add_space(SP3);
+        if !self.showing_sample && !self.entry_rows.is_empty() {
+            let funnel = entry_funnel(&self.entry_rows);
+            ui.label(
+                RichText::new(funnel.line())
+                    .size(13.5)
+                    .strong()
+                    .color(ACCENT),
+            );
+            ui.add_space(SP2);
+            if funnel.verified_dual == 0 {
+                warn_banner(
+                    ui,
+                    "当前没有「已验证 + 双达标」入口，下面的组合只是现有数据拼出的参考、不是推荐。下一步：确认验证域名填的是自己的 edgetunnel 域名；调大精测数量（如 300-500）再扫；或换时段重扫。组合池说明：只要有已验证入口，组合就只用已验证的（未验证的连不上，不进组合），所以候选可能只剩 1 个。",
+                );
+            }
+            if let Some(diag) = funnel.reset_diagnosis(&self.settings.test_host) {
+                warn_banner(ui, &diag);
+            }
+        }
         ui.horizontal(|ui| {
             section_title(ui, "Top 5 组合推荐");
             ui.add_space(SP3);
@@ -3580,7 +3743,7 @@ impl RouteForgeApp {
                                         c.entry_median_ms,
                                         c.entry_p95_ms
                                     ) {
-                                        "双达标 ✓"
+                                        "双达标"
                                     } else {
                                         "未达标"
                                     },
