@@ -513,6 +513,7 @@ impl RouteForgeApp {
                 colo: r.colo,
                 colo_note: None,
                 entry_median_ms: r.entry_median_ms,
+                entry_p95_ms: None,
                 exit_host: r.exit_host,
                 exit_country: r.exit_country,
                 exit_ip: r.exit_ip,
@@ -662,15 +663,21 @@ impl RouteForgeApp {
                 }
                 Ok(JobEvent::Finished(summary)) => {
                     let verdict = match summary.best_median_ms {
-                        Some(ms) if ms <= 130.0 => {
-                            format!("最优中位数 {ms:.0}ms ≤ 130ms，达标 ✓")
+                        Some(ms) if crate::engine::acceptance_pass(ms, summary.best_p95_ms) => {
+                            format!("最优中位数 {ms:.0}ms ≤130 且 p95 <300，双达标 ✓")
                         }
-                        Some(ms) => format!("最优中位数 {ms:.0}ms > 130ms，未达标"),
+                        Some(ms) => {
+                            format!("最优中位数 {ms:.0}ms，未达标（须中位数≤130 且 p95<300）")
+                        }
                         None => "无可用入口".to_string(),
                     };
                     self.status_note = format!(
-                        "{}入口扫描完成：候选 {}，可用 {}，精测 {}，耗时 {:.1}s。{}（p95 {}，只记录）",
-                        if summary.cancelled { "已停止。" } else { "" },
+                        "{}入口扫描完成：候选 {}，可用 {}，精测 {}，耗时 {:.1}s。{}（p95 {}）",
+                        if summary.cancelled {
+                            "已停止。"
+                        } else {
+                            ""
+                        },
                         summary.total,
                         summary.ok,
                         summary.fine_done,
@@ -1003,6 +1010,7 @@ impl RouteForgeApp {
                     colo: m.colo.clone(),
                     colo_note: colo_note(m),
                     median_ms,
+                    p95_ms: m.tcp_p95_ms,
                     score: m.score.unwrap_or(0.0),
                 })
             })
@@ -1067,9 +1075,10 @@ impl RouteForgeApp {
         );
     }
 
-    /// Verified entries for export (v0.6.1): TLS+HTTP probe against the
-    /// verification host succeeded and median within threshold, best
-    /// first. Unverified entries are excluded by default.
+    /// Primary export entries (v0.6.3): verified (TLS+HTTP probe ok)
+    /// AND dual acceptance gates pass (median <=130, p95 <300).
+    /// Unverified or not-passing entries are excluded by default and
+    /// only appear as a labelled secondary group when opted in.
     fn export_entries(&self) -> Vec<ExportEntry> {
         self.export_candidates(true)
     }
@@ -1082,7 +1091,7 @@ impl RouteForgeApp {
         }
     }
 
-    fn export_candidates(&self, verified: bool) -> Vec<ExportEntry> {
+    fn export_candidates(&self, primary: bool) -> Vec<ExportEntry> {
         if self.showing_sample {
             return Vec::new();
         }
@@ -1090,7 +1099,7 @@ impl RouteForgeApp {
             .entry_rows
             .iter()
             .filter(|m| m.tcp_median_ms.is_some())
-            .filter(|m| m.verified() == verified)
+            .filter(|m| (m.verified() && m.acceptance_pass()) == primary)
             .filter(|m| {
                 m.tcp_median_ms
                     .is_some_and(|ms| ms <= self.settings.export_max_ms.max(1) as f64)
@@ -1118,13 +1127,15 @@ impl RouteForgeApp {
             .collect()
     }
 
+    /// Entries excluded from the primary export group: unverified
+    /// and/or failing the dual acceptance gates.
     fn unverified_count(&self) -> usize {
         if self.showing_sample {
             return 0;
         }
         self.entry_rows
             .iter()
-            .filter(|m| m.tcp_median_ms.is_some() && !m.verified())
+            .filter(|m| m.tcp_median_ms.is_some() && !(m.verified() && m.acceptance_pass()))
             .count()
     }
 
@@ -1142,7 +1153,7 @@ impl RouteForgeApp {
                     &self.export_params(),
                 ) {
                     Ok(extra) => format!(
-                        "# 已验证入口（TLS+HTTP 探活通过）\n{text}\n# 未验证入口（可能连不上，谨慎使用）\n{extra}"
+                        "# 已验证且双达标入口（探活通过，中位数≤130ms 且 p95<300ms）\n{text}\n# 未验证/未达标入口（可能连不上或不稳定，谨慎使用）\n{extra}"
                     ),
                     Err(_) => text,
                 }
@@ -1635,9 +1646,11 @@ fn entry_row_strings(rank: usize, m: &EntryMeasurement) -> [String; 9] {
         tls,
         download,
         colo,
-        m.score
-            .map(|s| format!("{s:.0}"))
-            .unwrap_or_else(|| "—".to_string()),
+        match m.score {
+            Some(s) if m.acceptance_pass() => format!("{s:.0} ✓"),
+            Some(s) => format!("{s:.0} 未达标"),
+            None => "—".to_string(),
+        },
     ]
 }
 
@@ -1661,11 +1674,19 @@ fn entry_copy_texts(ip: &str, port: u16, colo: Option<&str>) -> (String, String,
 
 fn combo_summary_text(c: &Combination) -> String {
     format!(
-        "组合：入口 {}:{}（落地 {}，中位数 {:.0}ms）→ 出口 {}（{}）· 预估总延迟 {:.0}ms · 综合评分 {:.0}",
+        "组合：入口 {}:{}（落地 {}，中位数 {:.0}ms，p95 {}，{}）→ 出口 {}（{}）· 预估总延迟 {:.0}ms · 综合评分 {:.0}",
         c.entry_ip,
         c.entry_port,
         c.colo.as_deref().unwrap_or("UNK"),
         c.entry_median_ms,
+        c.entry_p95_ms
+            .map(|v| format!("{v:.0}ms"))
+            .unwrap_or_else(|| "暂无".to_string()),
+        if crate::engine::acceptance_pass(c.entry_median_ms, c.entry_p95_ms) {
+            "双达标"
+        } else {
+            "未达标"
+        },
         c.exit_host,
         c.exit_country.as_deref().unwrap_or("未知"),
         c.est_total_ms,
@@ -2072,10 +2093,10 @@ impl RouteForgeApp {
                 .show(ctx, |ui| {
                     ui.set_max_width(460.0);
                     for line in [
-                        "· 真连接延迟中位数 ≤130ms 为验收线；p95/丢包/抖动/吞吐只记录看稳定性。",
+                        "· 验收双门槛：真连接延迟中位数 ≤130ms 且 p95 <300ms，两条同时满足才算达标；丢包/抖动/吞吐记录看稳定性。",
                         "· 已验证 = 对验证域名 TLS+HTTP 探活通过（trace 或根路径拿到 HTTP 响应）。TCP/下载通不代表可用，逐 IP 不同。",
-                        "· 导出默认只含已验证且中位数达标的入口；未验证单独分组、默认不勾选。",
-                        "· 组合预估总延迟为模型估算，最终以本地实测中位数为准。",
+                        "· 导出默认只含已验证且双达标的入口；未验证/未达标单独分组、默认不勾选。",
+                        "· 组合预估总延迟为模型估算，最终以本地实测中位数与 p95 为准。",
                     ] {
                         ui.label(RichText::new(line).size(14.0).color(TEXT));
                         ui.add_space(SP2);
@@ -2386,12 +2407,20 @@ impl RouteForgeApp {
                 (Some(ms), Some(best)) => Some((
                     format!("{ms:.0} ms"),
                     format!(
-                        "{} · 落地 {} · 中位数验收 ≤130ms",
+                        "{} · 落地 {} · p95 {} · {}",
                         best.ip,
                         match (&best.colo, colo_note(best)) {
                             (Some(c), _) if !c.is_empty() && c != "UNK" => c.clone(),
                             (_, Some(note)) => format!("未知（{note}）"),
                             _ => "未知".to_string(),
+                        },
+                        best.tcp_p95_ms
+                            .map(|v| format!("{v:.0}ms"))
+                            .unwrap_or_else(|| "暂无".to_string()),
+                        if best.acceptance_pass() {
+                            "双达标 ✓（中位数≤130 且 p95<300）"
+                        } else {
+                            "未达标（须中位数≤130 且 p95<300）"
                         }
                     ),
                 )),
@@ -2938,6 +2967,7 @@ impl RouteForgeApp {
                                             | "失败"
                                     )
                                     || text.starts_with("UNK")
+                                    || text.contains("未达标")
                                 {
                                     WARN
                                 } else if ci == 7 {
@@ -3522,7 +3552,7 @@ impl RouteForgeApp {
                             ui.add_space(SP2);
                             ui.label(
                                 RichText::new(format!(
-                                    "入口 {}:{}（落地 {}，中位数 {:.0}ms） → 出口 {}（{}）",
+                                    "入口 {}:{}（落地 {}，中位数 {:.0}ms，p95 {}，{}） → 出口 {}（{}）",
                                     c.entry_ip,
                                     c.entry_port,
                                     match (&c.colo, &c.colo_note) {
@@ -3531,6 +3561,17 @@ impl RouteForgeApp {
                                         _ => "未知".to_string(),
                                     },
                                     c.entry_median_ms,
+                                    c.entry_p95_ms
+                                        .map(|v| format!("{v:.0}ms"))
+                                        .unwrap_or_else(|| "暂无".to_string()),
+                                    if crate::engine::acceptance_pass(
+                                        c.entry_median_ms,
+                                        c.entry_p95_ms
+                                    ) {
+                                        "双达标 ✓"
+                                    } else {
+                                        "未达标"
+                                    },
                                     c.exit_host,
                                     c.exit_country.as_deref().unwrap_or("未知"),
                                 ))
@@ -3727,7 +3768,7 @@ impl RouteForgeApp {
                 changed |= ui
                     .checkbox(
                         &mut self.settings.export_include_unverified,
-                        RichText::new("包含未验证入口（可能连不上）")
+                        RichText::new("包含未验证/未达标入口（可能连不上或不稳定）")
                             .size(14.0)
                             .color(TEXT),
                     )
@@ -3735,7 +3776,7 @@ impl RouteForgeApp {
                 ui.add_space(SP3);
                 ui.label(
                     RichText::new(format!(
-                        "默认只导出已验证（对验证域名 TLS+HTTP 探活通过）；未验证 {} 个{}",
+                        "默认只导出已验证且双达标（中位数≤130 且 p95<300）；未验证/未达标 {} 个{}",
                         self.unverified_count(),
                         if self.settings.export_include_unverified {
                             "将单独分组标注"
@@ -3776,12 +3817,12 @@ impl RouteForgeApp {
                 ui.label(
                     RichText::new(match &generated {
                         Ok(_) => format!(
-                            "预览：已验证 {} 个{} · 拖选 + Ctrl+C，或右键复制",
+                            "预览：已验证且双达标 {} 个{} · 拖选 + Ctrl+C，或右键复制",
                             entries.len(),
                             if unverified.is_empty() {
                                 String::new()
                             } else {
-                                format!(" + 未验证 {} 个（单独分组）", unverified.len())
+                                format!(" + 未验证/未达标 {} 个（单独分组）", unverified.len())
                             }
                         ),
                         Err(e) => e.clone(),
@@ -4030,6 +4071,7 @@ mod tests {
             colo: Some("NRT".into()),
             colo_note: None,
             entry_median_ms: 41.0,
+            entry_p95_ms: Some(90.0),
             exit_host: "proxyip.example.net".into(),
             exit_country: Some("SG".into()),
             exit_ip: None,

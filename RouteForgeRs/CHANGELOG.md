@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.6.3 — dual acceptance gates
+
+- Acceptance upgraded (user decision 2026-12-26): RTT median <=130ms
+  AND p95 <300ms, both hard gates (p95 was record-only before).
+  Missing p95 cannot pass
+- Entry scoring: dual-gate pass earns a bonus, failing either gate is
+  demoted even with a lucky median (49ms median / 1067ms p95);
+  entry table score cell shows pass/fail tag
+- Export default group is now verified AND dual-gate-passing;
+  unverified or not-passing entries form the labelled secondary
+  group, excluded unless explicitly opted in
+- Dashboard best-entry card, combination cards, scan-finished
+  verdict, headless verdict and the acceptance-criteria dialog all
+  state the dual gates
+- Regression tests: 49/1067 fails, 120/250 passes, 140/200 fails,
+  boundary 130/299 passes and 130/300 fails
+
 ## 0.6.2 — Windows theme fix
 
 - Fix white menu bar / menu popups / text inputs / trend toggle on

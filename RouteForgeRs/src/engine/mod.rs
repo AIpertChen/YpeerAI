@@ -26,8 +26,20 @@ pub fn p95(samples: &[f64]) -> Option<f64> {
     Some(v[idx.min(v.len() - 1)])
 }
 
+/// Acceptance gates (v0.6.3, user decision 2026-12-26): BOTH must
+/// hold — RTT median <= 130ms AND p95 < 300ms. p95 was record-only
+/// before v0.6.3; it is now a hard gate.
+pub const ACCEPT_MEDIAN_MAX_MS: f64 = 130.0;
+pub const ACCEPT_P95_MAX_MS: f64 = 300.0;
+
+/// True only when both acceptance gates pass. Missing p95 cannot pass:
+/// no tail data, no acceptance claim.
+pub fn acceptance_pass(median_ms: f64, p95_ms: Option<f64>) -> bool {
+    median_ms <= ACCEPT_MEDIAN_MAX_MS && p95_ms.is_some_and(|p| p < ACCEPT_P95_MAX_MS)
+}
+
 /// Jitter: population standard deviation of samples (ms).
-/// Recorded for stability only; acceptance uses the median.
+/// Recorded for stability; acceptance uses median + p95 gates.
 pub fn jitter(samples: &[f64]) -> Option<f64> {
     if samples.len() < 2 {
         return samples.first().map(|_| 0.0);
@@ -82,6 +94,13 @@ pub fn entry_score(
     if let Some(j) = jitter_ms {
         score -= ((j - 30.0).max(0.0) / 15.0).min(20.0);
     }
+    // Dual acceptance gates (v0.6.3): pass earns a bonus, fail is
+    // demoted even with a lucky median (49ms median / 1067ms p95).
+    if acceptance_pass(tcp_median_ms, tcp_p95_ms) {
+        score += 8.0;
+    } else {
+        score -= 12.0;
+    }
     if verified {
         score += 15.0;
     } else if fine_done {
@@ -133,6 +152,7 @@ pub struct EntryCand {
     /// Why colo is unknown (short label), shown instead of bare unknown.
     pub colo_note: Option<String>,
     pub median_ms: f64,
+    pub p95_ms: Option<f64>,
     pub score: f64,
 }
 
@@ -157,6 +177,7 @@ pub struct Combination {
     pub colo: Option<String>,
     pub colo_note: Option<String>,
     pub entry_median_ms: f64,
+    pub entry_p95_ms: Option<f64>,
     pub exit_host: String,
     pub exit_country: Option<String>,
     pub exit_ip: Option<String>,
@@ -173,7 +194,7 @@ pub struct Combination {
 /// that leg with user->entry, hence:
 ///   est = entry_median + max(target_median - exit_tcp, 15% of target_median)
 /// This is an estimate for ranking, labelled as such in the UI; the
-/// acceptance metric remains the measured entry median.
+/// acceptance metric remains the measured entry median + p95 gates.
 pub fn combine(entries: &[EntryCand], exits: &[ExitCand], top: usize) -> Vec<Combination> {
     let mut out = Vec::new();
     for e in entries.iter().take(10) {
@@ -220,6 +241,7 @@ pub fn combine(entries: &[EntryCand], exits: &[ExitCand], top: usize) -> Vec<Com
                 colo: e.colo.clone(),
                 colo_note: e.colo_note.clone(),
                 entry_median_ms: e.median_ms,
+                entry_p95_ms: e.p95_ms,
                 exit_host: x.host.clone(),
                 exit_country: x.country.clone(),
                 exit_ip: x.exit_ip.clone(),
@@ -304,6 +326,7 @@ mod tests {
                 colo: Some("NRT".into()),
                 colo_note: None,
                 median_ms: 40.0,
+                p95_ms: Some(90.0),
                 score: 90.0,
             },
             EntryCand {
@@ -312,6 +335,7 @@ mod tests {
                 colo: Some("SIN".into()),
                 colo_note: None,
                 median_ms: 120.0,
+                p95_ms: Some(90.0),
                 score: 60.0,
             },
         ];
@@ -364,6 +388,7 @@ mod tests {
             colo: None,
             colo_note: Some("重置".into()),
             median_ms: 50.0,
+            p95_ms: Some(90.0),
             score: 70.0,
         }];
         let exits = vec![ExitCand {
@@ -440,5 +465,39 @@ mod tests {
         );
         let u = entry_score(60.0, Some(90.0), Some(8.0), None, None, false, true);
         assert!(v > u + 25.0);
+    }
+
+    #[test]
+    fn acceptance_dual_gates() {
+        // v0.6.3 user decision: median <=130 AND p95 <300, both hard.
+        assert!(
+            !acceptance_pass(49.0, Some(1067.0)),
+            "lucky median, bad tail"
+        );
+        assert!(acceptance_pass(120.0, Some(250.0)));
+        assert!(!acceptance_pass(140.0, Some(200.0)), "median over gate");
+        assert!(acceptance_pass(130.0, Some(299.0)));
+        assert!(!acceptance_pass(130.0, Some(300.0)), "p95 gate is strict <");
+        assert!(!acceptance_pass(80.0, None), "no p95 data, no pass");
+        // Scoring follows the gates: same median, pass beats fail.
+        let pass = entry_score(
+            120.0,
+            Some(250.0),
+            Some(20.0),
+            Some(150.0),
+            None,
+            true,
+            true,
+        );
+        let fail = entry_score(
+            120.0,
+            Some(450.0),
+            Some(20.0),
+            Some(150.0),
+            None,
+            true,
+            true,
+        );
+        assert!(pass > fail + 15.0, "pass {pass} vs fail {fail}");
     }
 }

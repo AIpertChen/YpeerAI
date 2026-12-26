@@ -151,8 +151,8 @@ fn window_icon() -> egui::IconData {
 }
 
 /// Headless entry scan (diagnostics / automation): prints progress and the
-/// acceptance verdict. Acceptance line: best true-connect median <= 130 ms;
-/// p95 is recorded only. Note the Windows build is GUI-subsystem, so this
+/// acceptance verdict. Acceptance gates (v0.6.3): median <= 130 ms AND
+/// p95 < 300 ms, both hard. Note the Windows build is GUI-subsystem, so this
 /// output is visible on Linux/macOS terminals.
 fn headless_scan(store: store::DbHandle, count: usize, network_label: String) -> i32 {
     let runtime = match runtime::WorkerRuntime::new() {
@@ -197,16 +197,18 @@ fn headless_scan(store: store::DbHandle, count: usize, network_label: String) ->
             match (s.best_median_ms, &s.best_ip) {
                 (Some(ms), Some(ip)) => {
                     println!(
-                        "最优入口 {ip} 落地 {}：真连接中位数 {ms:.1}ms，p95 {}（只记录）",
+                        "最优入口 {ip} 落地 {}：真连接中位数 {ms:.1}ms，p95 {}",
                         s.best_colo.as_deref().unwrap_or("未知"),
                         s.best_p95_ms
                             .map(|v| format!("{v:.1}ms"))
                             .unwrap_or_else(|| "暂无".to_string())
                     );
-                    if ms <= 130.0 {
-                        println!("验收：中位数 {ms:.1}ms ≤ 130ms，达标 ✓（以本机网络为准）");
+                    if engine::acceptance_pass(ms, s.best_p95_ms) {
+                        println!(
+                            "验收：中位数 {ms:.1}ms ≤130 且 p95 <300，双达标 ✓（以本机网络为准）"
+                        );
                     } else {
-                        println!("验收：中位数 {ms:.1}ms > 130ms，未达标（以本机网络为准）");
+                        println!("验收：未达标（须中位数≤130 且 p95<300，以本机网络为准）");
                     }
                 }
                 _ => println!("验收：无可用入口"),

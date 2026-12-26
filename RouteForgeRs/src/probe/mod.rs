@@ -1,9 +1,9 @@
 //! Entry probe layer (G1): Cloudflare IP ranges, candidate sampling,
 //! TCP coarse screen, then TLS + trace colo + download fine measurement.
 //!
-//! Acceptance metric (user decision 2026-12-26): true-connect latency
-//! **median <= 130 ms** is the pass line; p95 / jitter / throughput are
-//! recorded for stability only, never used as a gate.
+//! Acceptance metric (user decision 2026-12-26, upgraded v0.6.3):
+//! true-connect latency **median <= 130 ms AND p95 < 300 ms**, both
+//! hard gates; jitter / throughput are recorded for stability.
 
 use crate::engine;
 use serde::{Deserialize, Serialize};
@@ -97,6 +97,12 @@ impl EntryMeasurement {
     /// even when TCP/download pass).
     pub fn verified(&self) -> bool {
         self.http_ok && self.tls_ms.is_some()
+    }
+
+    /// Dual acceptance gates (v0.6.3): median <=130ms and p95 <300ms.
+    pub fn acceptance_pass(&self) -> bool {
+        self.tcp_median_ms
+            .is_some_and(|ms| engine::acceptance_pass(ms, self.tcp_p95_ms))
     }
 
     pub fn recompute_score(&mut self) {

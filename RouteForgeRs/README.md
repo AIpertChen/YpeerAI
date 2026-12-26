@@ -116,7 +116,8 @@ per exit host for diversity). The estimated total latency replaces the
 user->ProxyIP leg already inside the target matrix with the measured
 entry median: `est = entry_median + max(target_avg - exit_tcp, 15% of
 target_avg)`. It is a ranking estimate, labelled as such; acceptance
-still uses the measured entry median (<= 130 ms). Each card explains the
+still uses the measured entry dual gates (median <= 130 ms AND
+p95 < 300 ms). Each card explains the
 bottleneck segment. One-click optimize chains entry scan -> exit
 evaluation -> combination with a three-segment progress bar, and the
 dashboard cards show the real best entry/exit/combination.
@@ -147,8 +148,9 @@ configurable concurrency and short timeouts. Two stages: a TCP coarse screen
 across all official Cloudflare IPv4 ranges (fetched live, cached in SQLite,
 built-in snapshot as last resort), then TLS handshake + `/cdn-cgi/trace`
 colo detection + a bounded download test on the fastest entries.
-**Acceptance line: best true-connect median ≤ 130 ms** on your own network;
-p95 / jitter / throughput are recorded for stability, not gated. It is a diagnostics tool in
+**Acceptance gates: true-connect median ≤ 130 ms AND p95 < 300 ms**
+(both hard gates since v0.6.3) on your own network; jitter / throughput
+are recorded for stability. It is a diagnostics tool in
 the spirit of ping/traceroute: it only measures, generates config text for
 the user to paste, and never modifies client/panel configuration itself.
 Keep concurrency reasonable on your own network.

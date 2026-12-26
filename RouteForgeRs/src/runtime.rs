@@ -23,7 +23,7 @@
 //!    download fine measurement on the fastest `fine_count` entries.
 //! 3. Rank by score, batch-insert run + results + samples into SQLite.
 //!
-//! Acceptance: best true-connect median <= 130 ms (p95 recorded only).
+//! Acceptance: median <= 130 ms AND p95 < 300 ms (dual gates, v0.6.3).
 
 use crate::probe::{
     fetch_cf_ranges, parse_ranges, probe_fine, probe_tcp, sample_candidates, EntryCandidate,
