@@ -13,7 +13,7 @@ not provide any proxy service.
 
 ## Status
 
-GUI-first development. Current stage **G5 + v0.6.8 polish** (entry + export + exit + combination + monitoring wired; feature-complete): native GUI
+GUI-first development. Current stage **G5 + v0.7.0** (entry + export + exit + combination + monitoring + end-to-end true-connection probe wired; feature-complete): native GUI
 (egui/eframe, no WebView), five pages (Dashboard / Entry Scan / Exit Test /
 Combine / Config & Monitor), dark theme, SQLite-backed settings. Entry
 scanning is real; remaining data areas show clearly labelled sample data
@@ -34,7 +34,7 @@ until their stage wires in:
 
 Exactly two files: one portable executable, delivered with a
 versioned file name (`RouteForgeRs-vX.Y.Z.exe`, e.g.
-`RouteForgeRs-v0.6.8.exe`, so new and old builds can sit side by side
+`RouteForgeRs-v0.7.0.exe`, so new and old builds can sit side by side
 without overwriting each other), plus a `routeforgers.db` (SQLite)
 created next to it on first run and shared by every version in the
 same directory. No installer,
@@ -69,7 +69,10 @@ cargo test probe::testbed   # offline, short injected timeouts, no flake
 cargo test                  # full suite must be green before delivery
 ```
 
-The testbed proves the code reacts correctly to each fault shape;
+The end-to-end probe has its own local mock WS+VLESS server in
+`src/probe_e2e.rs` tests (full handshake + timing, `/proxyip=` path
+capture, wrong UUID, WS reject, target timeout), run by the full
+suite. The testbed proves the code reacts correctly to each fault shape;
 it is **not** a real-link measurement and does not replace field
 acceptance on the user's own network (median <=130ms, p95 <300ms,
 exported node actually connecting).
@@ -134,7 +137,7 @@ SG/JP/KR score a preference bonus; HK is penalized and flagged as not
 recommended for AI login-class targets; CN egress is heavily
 penalized (it defeats the route's purpose).
 
-Every background job (entry/exit/optimize/monitor) drives a global
+Every background job (entry/exit/optimize/monitor/end-to-end) drives a global
 progress system: the top bar always shows task name, current phase,
 percentage, counts, elapsed/ETA and a cancel button on every page;
 entry/exit pages add segmented coarse/fine bars, the combine page a
@@ -154,6 +157,37 @@ node measures. Acceptance still uses the measured entry dual gates
 evaluation -> combination with a three-segment progress bar, and the
 dashboard cards show the real best entry/exit/combination.
 
+## End-to-end true-connection probe (v0.7.0)
+
+On the Combine page the tool acts as the client and measures the
+full route per combination: TCP -> TLS (SNI/Host = your node
+domain) -> WebSocket upgrade -> VLESS handshake (UUID from the
+local settings) -> inner TLS to a target site (default
+`www.google.com:443`), timing first byte (TTFB) and per-stage
+medians. Staged elimination: up to 12 candidate entries are
+screened against the baseline exit (2 samples), then the top 5
+entries run the matrix against every reachable ProxyIP from the
+exit evaluation (CN excluded, cap 8) at a configurable sample
+count (default 3) and concurrency (default 16), with
+cancellation and streamed, ranked results persisted to
+`e2e_results` (schema v8).
+
+Pinned exits use the edgetunnel WS path form
+`/proxyip=<host:port>` (per official docs this overrides the
+PROXYIP environment variable); whether a given deployment
+version supports it is decided by the field measurement, and
+the UI labels it as such. The baseline combination — no ProxyIP
+specified, path `/`, labelled "Worker直连基线（不指定ProxyIP）"
+— ranks in the same table and metric as pinned ProxyIPs, so
+whether direct is faster is answered by measurement. The
+baseline follows the Worker backend configuration: direct
+Worker egress when no backend PROXYIP is set, the backend exit
+when one is. "用此组合导出" preselects the entry and pins the
+same path into the generated V2rayN link (baseline exports `/`).
+The dashboard best-combination card prefers measured
+end-to-end results and shows the baseline-vs-ProxyIP verdict;
+the region-distance estimate remains only as fallback.
+
 ## Monitoring & history (G5)
 
 While the app runs, scheduled re-tests (configurable interval and
@@ -168,7 +202,8 @@ config page shows the next re-test countdown plus the monitor log.
 
 All runtime and result data lives in SQLite (`runs`, `entry_results`,
 `probe_samples`, `exit_results`, `target_latencies`, `combinations`,
-`monitor_log`, `sources_cache`, `settings`, `exports_log`), WAL mode,
+`e2e_results`, `monitor_log`, `sources_cache`, `settings`,
+`exports_log`), WAL mode,
 schema migrated via `user_version`. Back up by copying the one `.db` file.
 
 ## Scanning behaviour

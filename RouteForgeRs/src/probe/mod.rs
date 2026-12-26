@@ -311,13 +311,13 @@ pub fn sample_candidates(
 
 // ---------- TLS plumbing ----------
 
-fn tls_connector() -> TlsConnector {
+pub(crate) fn tls_connector() -> TlsConnector {
     connector_with_roots(RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
     })
 }
 
-fn connector_with_roots(roots: RootCertStore) -> TlsConnector {
+pub(crate) fn connector_with_roots(roots: RootCertStore) -> TlsConnector {
     // ring provider chosen deliberately: pure-Rust build + easy Windows
     // cross-compile; post-quantum key exchange is unnecessary for probes.
     #[allow(deprecated)]
@@ -332,7 +332,7 @@ fn connector_with_roots(roots: RootCertStore) -> TlsConnector {
     TlsConnector::from(Arc::new(config))
 }
 
-fn classify_io_error(stage: &str, e: &std::io::Error) -> String {
+pub(crate) fn classify_io_error(stage: &str, e: &std::io::Error) -> String {
     use std::io::ErrorKind::*;
     let msg = e.to_string().to_ascii_lowercase();
     if msg.contains("certificate") || msg.contains("cert") && msg.contains("invalid") {

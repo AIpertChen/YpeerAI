@@ -11,7 +11,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, SyncSender};
 
-pub const SCHEMA_VERSION: i64 = 7;
+pub const SCHEMA_VERSION: i64 = 8;
 const COMMAND_CHANNEL_CAPACITY: usize = 128;
 
 /// Summary of the most recent run, for the status bar / dashboard.
@@ -85,6 +85,29 @@ pub struct CombinationRow {
     pub rank: i64,
 }
 
+/// One end-to-end combination result row (v0.7.0).
+#[derive(Debug, Clone)]
+pub struct E2eResultRow {
+    pub entry_ip: String,
+    pub entry_port: u16,
+    pub colo: Option<String>,
+    pub proxyip: Option<String>,
+    pub proxy_country: Option<String>,
+    pub phase: i64,
+    pub target_host: String,
+    pub median_ms: Option<f64>,
+    pub p95_ms: Option<f64>,
+    pub ok_count: i64,
+    pub attempts: i64,
+    pub tcp_ms: Option<f64>,
+    pub tls_ms: Option<f64>,
+    pub ws_ms: Option<f64>,
+    pub inner_ms: Option<f64>,
+    pub http_status: Option<i64>,
+    pub error: Option<String>,
+    pub rank: i64,
+}
+
 pub type HistorySeries = Vec<(String, f64)>;
 pub type MonitorLogRow = (String, String, String, bool);
 
@@ -127,6 +150,16 @@ enum Command {
         rows: Vec<CombinationRow>,
     },
     LatestCombinations(usize, Reply<Vec<CombinationRow>>),
+    InsertE2eRun {
+        started_at: String,
+        finished_at: String,
+        network_label: String,
+        params_json: String,
+        status: String,
+        rows: Vec<E2eResultRow>,
+        reply: Reply<i64>,
+    },
+    LatestE2eResults(usize, Reply<Vec<E2eResultRow>>),
     LatestRunOfKind(String, Reply<Option<LatestRun>>),
     LogMonitor {
         created_at: String,
@@ -335,6 +368,30 @@ impl DbHandle {
         self.request(|r| Command::LatestCombinations(limit, r))
     }
 
+    pub fn insert_e2e_run(
+        &self,
+        started_at: String,
+        finished_at: String,
+        network_label: String,
+        params_json: String,
+        status: String,
+        rows: Vec<E2eResultRow>,
+    ) -> Result<i64, String> {
+        self.request(|reply| Command::InsertE2eRun {
+            started_at,
+            finished_at,
+            network_label,
+            params_json,
+            status,
+            rows,
+            reply,
+        })
+    }
+
+    pub fn latest_e2e_results(&self, limit: usize) -> Result<Vec<E2eResultRow>, String> {
+        self.request(|r| Command::LatestE2eResults(limit, r))
+    }
+
     pub fn latest_run_of_kind(&self, kind: &str) -> Result<Option<LatestRun>, String> {
         let kind = kind.to_string();
         self.request(|r| Command::LatestRunOfKind(kind, r))
@@ -451,6 +508,27 @@ fn db_actor_loop(mut db: Db, rx: Receiver<Command>) {
             }
             Command::LatestCombinations(limit, reply) => {
                 let _ = reply.send(db.latest_combinations(limit));
+            }
+            Command::InsertE2eRun {
+                started_at,
+                finished_at,
+                network_label,
+                params_json,
+                status,
+                rows,
+                reply,
+            } => {
+                let _ = reply.send(db.insert_e2e_run(
+                    &started_at,
+                    &finished_at,
+                    &network_label,
+                    &params_json,
+                    &status,
+                    &rows,
+                ));
+            }
+            Command::LatestE2eResults(limit, reply) => {
+                let _ = reply.send(db.latest_e2e_results(limit));
             }
             Command::LatestRunOfKind(kind, reply) => {
                 let _ = reply.send(db.latest_run_of_kind(&kind));
@@ -695,9 +773,67 @@ impl Db {
                 )
                 .map_err(|e| e.to_string())?;
             }
-            tx.pragma_update(None, "user_version", SCHEMA_VERSION)
+            tx.pragma_update(None, "user_version", 7)
                 .map_err(|e| e.to_string())?;
             tx.commit().map_err(|e| e.to_string())?;
+        }
+        if version < 8 {
+            // v0.7.0: end-to-end combination results. The runs.kind
+            // CHECK constraint predates the 'e2e' kind, so rebuild
+            // the runs table (foreign_keys toggled outside the tx).
+            self.conn
+                .pragma_update(None, "foreign_keys", "OFF")
+                .map_err(|e| e.to_string())?;
+            let result = (|| -> Result<(), String> {
+                let tx = self.conn.transaction().map_err(|e| e.to_string())?;
+                tx.execute_batch(
+                    "
+                    CREATE TABLE runs_new (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        kind TEXT NOT NULL CHECK (kind IN ('entry','exit','combine','watch','e2e')),
+                        started_at TEXT NOT NULL,
+                        finished_at TEXT,
+                        network_label TEXT NOT NULL DEFAULT '',
+                        params_json TEXT NOT NULL DEFAULT '{}',
+                        status TEXT NOT NULL DEFAULT 'running'
+                    );
+                    INSERT INTO runs_new SELECT * FROM runs;
+                    DROP TABLE runs;
+                    ALTER TABLE runs_new RENAME TO runs;
+                    CREATE TABLE e2e_results (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        run_id INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+                        entry_ip TEXT NOT NULL,
+                        entry_port INTEGER NOT NULL,
+                        colo TEXT,
+                        proxyip TEXT,
+                        proxy_country TEXT,
+                        phase INTEGER NOT NULL DEFAULT 1,
+                        target_host TEXT NOT NULL DEFAULT '',
+                        median_ms REAL,
+                        p95_ms REAL,
+                        ok_count INTEGER NOT NULL DEFAULT 0,
+                        attempts INTEGER NOT NULL DEFAULT 0,
+                        tcp_ms REAL,
+                        tls_ms REAL,
+                        ws_ms REAL,
+                        inner_ms REAL,
+                        http_status INTEGER,
+                        error TEXT,
+                        rank INTEGER NOT NULL DEFAULT 0
+                    );
+                    CREATE INDEX idx_e2e_results_run ON e2e_results(run_id, rank);
+                    ",
+                )
+                .map_err(|e| e.to_string())?;
+                tx.pragma_update(None, "user_version", SCHEMA_VERSION)
+                    .map_err(|e| e.to_string())?;
+                tx.commit().map_err(|e| e.to_string())
+            })();
+            self.conn
+                .pragma_update(None, "foreign_keys", "ON")
+                .map_err(|e| e.to_string())?;
+            result?;
         }
         Ok(())
     }
@@ -1049,6 +1185,99 @@ impl Db {
             .map_err(|e| e.to_string())
     }
 
+    fn insert_e2e_run(
+        &mut self,
+        started_at: &str,
+        finished_at: &str,
+        network_label: &str,
+        params_json: &str,
+        status: &str,
+        rows: &[E2eResultRow],
+    ) -> Result<i64, String> {
+        let tx = self.conn.transaction().map_err(|e| e.to_string())?;
+        tx.execute(
+            "INSERT INTO runs(kind, started_at, finished_at, network_label, params_json, status)
+             VALUES('e2e', ?1, ?2, ?3, ?4, ?5)",
+            params![started_at, finished_at, network_label, params_json, status],
+        )
+        .map_err(|e| e.to_string())?;
+        let run_id = tx.last_insert_rowid();
+        for row in rows {
+            tx.execute(
+                "INSERT INTO e2e_results
+                 (run_id, entry_ip, entry_port, colo, proxyip, proxy_country, phase,
+                  target_host, median_ms, p95_ms, ok_count, attempts, tcp_ms, tls_ms,
+                  ws_ms, inner_ms, http_status, error, rank)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
+                        ?15, ?16, ?17, ?18, ?19)",
+                params![
+                    run_id,
+                    row.entry_ip,
+                    row.entry_port,
+                    row.colo,
+                    row.proxyip,
+                    row.proxy_country,
+                    row.phase,
+                    row.target_host,
+                    row.median_ms,
+                    row.p95_ms,
+                    row.ok_count,
+                    row.attempts,
+                    row.tcp_ms,
+                    row.tls_ms,
+                    row.ws_ms,
+                    row.inner_ms,
+                    row.http_status,
+                    row.error,
+                    row.rank
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(run_id)
+    }
+
+    fn latest_e2e_results(&self, limit: usize) -> Result<Vec<E2eResultRow>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT entry_ip, entry_port, colo, proxyip, proxy_country, phase,
+                        target_host, median_ms, p95_ms, ok_count, attempts, tcp_ms,
+                        tls_ms, ws_ms, inner_ms, http_status, error, rank
+                 FROM e2e_results
+                 WHERE run_id = (SELECT MAX(id) FROM runs WHERE kind = 'e2e')
+                 ORDER BY rank ASC LIMIT ?1",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([limit as i64], |r| {
+                Ok(E2eResultRow {
+                    entry_ip: r.get(0)?,
+                    entry_port: r.get::<_, i64>(1)? as u16,
+                    colo: r.get(2)?,
+                    proxyip: r.get(3)?,
+                    proxy_country: r.get(4)?,
+                    phase: r.get(5)?,
+                    target_host: r.get(6)?,
+                    median_ms: r.get(7)?,
+                    p95_ms: r.get(8)?,
+                    ok_count: r.get(9)?,
+                    attempts: r.get(10)?,
+                    tcp_ms: r.get(11)?,
+                    tls_ms: r.get(12)?,
+                    ws_ms: r.get(13)?,
+                    inner_ms: r.get(14)?,
+                    http_status: r.get(15)?,
+                    error: r.get(16)?,
+                    rank: r.get(17)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
+    }
+
     fn log_monitor(
         &self,
         created_at: &str,
@@ -1201,6 +1430,45 @@ mod tests {
         assert_eq!(db.user_version().unwrap(), SCHEMA_VERSION);
         assert_eq!(db.count_runs().unwrap(), 0);
         assert_eq!(db.latest_run().unwrap(), None);
+    }
+
+    #[test]
+    fn e2e_run_roundtrip() {
+        let db = DbHandle::open_in_memory().unwrap();
+        assert_eq!(db.user_version().unwrap(), SCHEMA_VERSION);
+        let row = E2eResultRow {
+            entry_ip: "192.0.2.1".into(),
+            entry_port: 443,
+            colo: Some("HKG".into()),
+            proxyip: Some("proxyip.sg.example.net:443".into()),
+            proxy_country: Some("SG".into()),
+            phase: 1,
+            target_host: "www.google.com".into(),
+            median_ms: Some(216.0),
+            p95_ms: Some(240.0),
+            ok_count: 3,
+            attempts: 3,
+            tcp_ms: Some(50.0),
+            tls_ms: Some(60.0),
+            ws_ms: Some(55.0),
+            inner_ms: Some(90.0),
+            http_status: Some(200),
+            error: None,
+            rank: 1,
+        };
+        db.insert_e2e_run(
+            "2026-12-26 13:00:00 UTC".into(),
+            "2026-12-26 13:01:00 UTC".into(),
+            "".into(),
+            "{}".into(),
+            "done".into(),
+            vec![row],
+        )
+        .unwrap();
+        let rows = db.latest_e2e_results(10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].median_ms, Some(216.0));
+        assert_eq!(rows[0].proxy_country.as_deref(), Some("SG"));
     }
 
     #[test]

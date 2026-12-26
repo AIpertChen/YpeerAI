@@ -1,5 +1,41 @@
 # Changelog
 
+## 0.7.0 — end-to-end true-connection probe (entry x exit matrix)
+
+- The tool now acts as the client and measures the full route per
+  combination: TCP -> TLS (SNI/Host = your node domain) ->
+  WebSocket upgrade -> VLESS handshake (UUID from local settings)
+  -> inner TLS to the target site, timing first byte (TTFB) plus
+  per-stage medians. Multiple samples per combination, median/p95
+  ranking, bounded concurrency (default 16, configurable),
+  cancellation, streamed results, persisted to the new SQLite
+  `e2e_results` table (schema v8)
+- Staged elimination: candidate entries are screened against the
+  baseline exit, then the top 5 entries run the full matrix
+  against every reachable ProxyIP (CN excluded, cap 8)
+- The baseline combination — no ProxyIP specified, WS path `/`,
+  labelled "Worker直连基线（不指定ProxyIP）" — is a first-class
+  row in the same ranking and metric as pinned ProxyIPs, so
+  whether direct is faster is answered by measurement. Note the
+  baseline follows the Worker backend configuration: direct
+  Worker egress when no backend PROXYIP is set, the backend exit
+  when one is
+- Pinned exits use the edgetunnel WS path form
+  `/proxyip=<host:port>` (per official docs, overrides the
+  PROXYIP environment variable); whether a given deployment
+  version supports it is decided by the field measurement, and
+  the UI says so. Exporting a measured combination pins the same
+  path into the generated V2rayN link (baseline exports `/`)
+- Dashboard best-combination and baseline-vs-ProxyIP cards now
+  prefer measured end-to-end results over the region-distance
+  estimate; the estimate remains as fallback
+- Mock testbed extended with a local WS+VLESS server: full
+  handshake + timing + `/proxyip=` path capture, wrong-UUID,
+  WS-reject (403) and target-timeout classification. Fake UUID
+  and example domains only; simulation is not a real-link result
+- Delivered as `RouteForgeRs-v0.7.0.exe`, coexisting with older
+  versioned builds and sharing the same `routeforgers.db`
+
 ## 0.6.8 — exit model correction (field finding)
 
 - Root cause: the combination estimate added locally measured

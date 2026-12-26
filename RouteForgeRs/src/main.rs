@@ -15,6 +15,7 @@ mod fonts;
 #[allow(dead_code)] // ico_bytes/png_bytes are used by build.rs via the same file
 mod icon;
 mod probe;
+mod probe_e2e;
 mod probe_exit;
 mod runtime;
 mod store;

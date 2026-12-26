@@ -29,11 +29,12 @@ use crate::probe::{
     fetch_cf_ranges, parse_ranges, probe_fine, probe_tcp, sample_candidates, EntryCandidate,
     EntryMeasurement, EntryScanParams, FALLBACK_RANGES, SOURCE_CACHE_NAME,
 };
+use crate::probe_e2e::{probe_e2e, E2eCandidate, E2eMeasurement, E2eParams};
 use crate::probe_exit::{
     fetch_source_url, parse_exit_sources, probe_exit_coarse, probe_exit_fine, ExitMeasurement,
     ExitScanParams,
 };
-use crate::store::{DbHandle, EntryResultRow, ExitResultRow};
+use crate::store::{DbHandle, E2eResultRow, EntryResultRow, ExitResultRow};
 use std::sync::mpsc::{Receiver, SyncSender};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -85,6 +86,18 @@ pub struct MonitorSummary {
     pub cancelled: bool,
 }
 
+/// Summary handed to the GUI when an end-to-end run ends.
+#[derive(Debug, Clone)]
+pub struct E2eSummary {
+    pub total: usize,
+    pub ok: usize,
+    pub elapsed_ms: u64,
+    pub best_median_ms: Option<f64>,
+    pub best_label: Option<String>,
+    pub started_at: String,
+    pub cancelled: bool,
+}
+
 /// Events streamed from a background job to the GUI (bounded channel).
 #[derive(Debug)]
 pub enum JobEvent {
@@ -104,6 +117,8 @@ pub enum JobEvent {
     },
     EntryMeasured(Box<EntryMeasurement>),
     ExitMeasured(Box<ExitMeasurement>),
+    E2eMeasured(Box<E2eMeasurement>),
+    E2eFinished(Box<E2eSummary>),
     MonitorFinished(Box<MonitorSummary>),
     Finished(Box<ScanSummary>),
     ExitFinished(Box<ExitSummary>),
@@ -164,6 +179,34 @@ impl WorkerRuntime {
         let job_cancel = cancel.clone();
         self.runtime.spawn(async move {
             run_exit_scan(params, store, network_label, tx, job_cancel).await;
+        });
+        JobHandle { cancel, events: rx }
+    }
+
+    /// Spawn an end-to-end combination run: entry screening on the
+    /// default exit, then top entries x ProxyIP matrix (v0.7.0).
+    pub fn spawn_e2e(
+        &self,
+        params: E2eParams,
+        entries: Vec<E2eCandidate>,
+        proxyips: Vec<(String, Option<String>)>,
+        store: DbHandle,
+        network_label: String,
+    ) -> JobHandle {
+        let cancel = CancellationToken::new();
+        let (tx, rx) = std::sync::mpsc::sync_channel(EVENT_CHANNEL_CAPACITY);
+        let job_cancel = cancel.clone();
+        self.runtime.spawn(async move {
+            run_e2e(
+                params,
+                entries,
+                proxyips,
+                store,
+                network_label,
+                tx,
+                job_cancel,
+            )
+            .await;
         });
         JobHandle { cancel, events: rx }
     }
@@ -996,6 +1039,279 @@ async fn run_monitor_retest(
         JobEvent::MonitorFinished(Box::new(summary)),
     )
     .await;
+}
+
+/// End-to-end combination run (v0.7.0), staged elimination:
+/// phase 0 measures each candidate entry against the baseline exit
+/// (no ProxyIP specified, path `/`); the best entries (by measured
+/// TTFB median) advance to phase 1, the entry x exit matrix where
+/// the baseline (Worker direct / backend-configured exit) is ranked
+/// in the same table, same metric, as every pinned ProxyIP. Concurrency is semaphore-bounded; results stream to
+/// the GUI and land in `e2e_results` in one transaction.
+async fn run_e2e(
+    params: E2eParams,
+    entries: Vec<E2eCandidate>,
+    proxyips: Vec<(String, Option<String>)>,
+    store: DbHandle,
+    network_label: String,
+    tx: SyncSender<JobEvent>,
+    cancel: CancellationToken,
+) {
+    let started = Instant::now();
+    let started_at = utc_now_string();
+    let concurrency = params.concurrency.clamp(1, 64);
+
+    async fn measure_batch(
+        candidates: Vec<E2eCandidate>,
+        params: &E2eParams,
+        concurrency: usize,
+        phase_index: usize,
+        phase_label: &str,
+        tx: &SyncSender<JobEvent>,
+        cancel: &CancellationToken,
+    ) -> (Vec<E2eMeasurement>, bool) {
+        let total = candidates.len();
+        let semaphore = Arc::new(Semaphore::new(concurrency));
+        let mut set: JoinSet<E2eMeasurement> = JoinSet::new();
+        for cand in candidates {
+            let sem = semaphore.clone();
+            let token = cancel.clone();
+            let params = params.clone();
+            set.spawn(async move {
+                let _permit = tokio::select! {
+                    _ = token.cancelled() => {
+                        return E2eMeasurement {
+                            entry_ip: cand.entry_ip.clone(),
+                            entry_port: cand.entry_port,
+                            colo: cand.colo.clone(),
+                            proxyip: cand.proxyip.clone(),
+                            proxy_country: cand.proxy_country.clone(),
+                            phase: cand.phase,
+                            target_host: params.target_host.clone(),
+                            samples_ms: Vec::new(),
+                            median_ms: None,
+                            p95_ms: None,
+                            ok_count: 0,
+                            attempts: 0,
+                            tcp_ms: None,
+                            tls_ms: None,
+                            ws_ms: None,
+                            inner_ms: None,
+                            http_status: None,
+                            error: Some("cancelled".to_string()),
+                        };
+                    }
+                    p = sem.acquire_owned() => match p {
+                        Ok(p) => p,
+                        Err(_) => return probe_e2e(cand, params).await,
+                    },
+                };
+                probe_e2e(cand, params).await
+            });
+        }
+        let mut out = Vec::with_capacity(total);
+        let mut done = 0usize;
+        let mut cancelled = false;
+        while let Some(joined) = set.join_next().await {
+            if cancel.is_cancelled() {
+                cancelled = true;
+                set.abort_all();
+                break;
+            }
+            done += 1;
+            if let Ok(m) = joined {
+                let _ = send_event(tx, cancel, JobEvent::E2eMeasured(Box::new(m.clone()))).await;
+                out.push(m);
+            }
+            let _ = send_event(
+                tx,
+                cancel,
+                JobEvent::Phase {
+                    index: phase_index,
+                    label: phase_label.to_string(),
+                    done,
+                    total,
+                },
+            )
+            .await;
+            let _ = send_event(tx, cancel, JobEvent::Progress { done, total }).await;
+        }
+        (out, cancelled)
+    }
+
+    fn rank_key(m: &E2eMeasurement) -> (bool, f64) {
+        // Successful first, then fastest median.
+        (m.median_ms.is_none(), m.median_ms.unwrap_or(f64::MAX))
+    }
+
+    // Phase 0: entry screening on the default exit (2 samples).
+    let mut screen_params = params.clone();
+    screen_params.samples = params.samples.clamp(1, 2);
+    let screen_candidates: Vec<E2eCandidate> = entries
+        .iter()
+        .map(|e| E2eCandidate {
+            proxyip: None,
+            proxy_country: None,
+            phase: 0,
+            ..e.clone()
+        })
+        .collect();
+    let _ = send_event(
+        &tx,
+        &cancel,
+        JobEvent::Note(format!(
+            "端到端筛选：{} 个入口 × Worker直连基线（不指定ProxyIP，目标 {}，并发 {}）…",
+            screen_candidates.len(),
+            params.target_host,
+            concurrency
+        )),
+    )
+    .await;
+    let (mut screen, mut cancelled) = measure_batch(
+        screen_candidates,
+        &screen_params,
+        concurrency,
+        0,
+        "入口端到端筛选",
+        &tx,
+        &cancel,
+    )
+    .await;
+    screen.sort_by(|a, b| {
+        rank_key(a)
+            .partial_cmp(&rank_key(b))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    // Phase 1: top entries x (baseline no-ProxyIP + each ProxyIP).
+    // The baseline is a first-class combination in the same ranking,
+    // so "is direct faster?" is answered by measurement.
+    let mut matrix: Vec<E2eMeasurement> = Vec::new();
+    if !cancelled {
+        let top: Vec<&E2eMeasurement> = screen
+            .iter()
+            .filter(|m| m.median_ms.is_some())
+            .take(5)
+            .collect();
+        let mut candidates: Vec<E2eCandidate> = Vec::new();
+        for m in &top {
+            candidates.push(E2eCandidate {
+                entry_ip: m.entry_ip.clone(),
+                entry_port: m.entry_port,
+                colo: m.colo.clone(),
+                proxyip: None,
+                proxy_country: None,
+                phase: 1,
+            });
+            for (host_port, country) in &proxyips {
+                candidates.push(E2eCandidate {
+                    entry_ip: m.entry_ip.clone(),
+                    entry_port: m.entry_port,
+                    colo: m.colo.clone(),
+                    proxyip: Some(host_port.clone()),
+                    proxy_country: country.clone(),
+                    phase: 1,
+                });
+            }
+        }
+        let _ = send_event(
+            &tx,
+            &cancel,
+            JobEvent::Note(format!(
+                "端到端组合：Top {} 入口 × {} 个出口（含 Worker直连基线）= {} 组合，每组合 {} 次采样，同口径排名…",
+                top.len(),
+                proxyips.len() + 1,
+                candidates.len(),
+                params.samples
+            )),
+        )
+        .await;
+        let (rows, c) = measure_batch(
+            candidates,
+            &params,
+            concurrency,
+            1,
+            "入口×ProxyIP 组合",
+            &tx,
+            &cancel,
+        )
+        .await;
+        matrix = rows;
+        cancelled = c;
+    }
+
+    let mut all: Vec<E2eMeasurement> = screen;
+    all.extend(matrix);
+    // Rank: phase-1 matrix first (the real combinations), then screen.
+    all.sort_by(|a, b| {
+        b.phase.cmp(&a.phase).then_with(|| {
+            rank_key(a)
+                .partial_cmp(&rank_key(b))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+    });
+    let ok = all.iter().filter(|m| m.median_ms.is_some()).count();
+    let best = all.iter().find(|m| m.phase == 1 && m.median_ms.is_some());
+    let summary = E2eSummary {
+        total: all.len(),
+        ok,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        best_median_ms: best.and_then(|m| m.median_ms),
+        best_label: best.map(|m| {
+            format!(
+                "{}:{}（{}）→ {}",
+                m.entry_ip,
+                m.entry_port,
+                m.colo.as_deref().unwrap_or("UNK"),
+                m.exit_label()
+            )
+        }),
+        started_at: started_at.clone(),
+        cancelled,
+    };
+    // Persist (params_json deliberately excludes the UUID).
+    let rows: Vec<E2eResultRow> = all
+        .iter()
+        .enumerate()
+        .map(|(i, m)| E2eResultRow {
+            entry_ip: m.entry_ip.clone(),
+            entry_port: m.entry_port,
+            colo: m.colo.clone(),
+            proxyip: m.proxyip.clone(),
+            proxy_country: m.proxy_country.clone(),
+            phase: i64::from(m.phase),
+            target_host: m.target_host.clone(),
+            median_ms: m.median_ms,
+            p95_ms: m.p95_ms,
+            ok_count: m.ok_count as i64,
+            attempts: m.attempts as i64,
+            tcp_ms: m.tcp_ms,
+            tls_ms: m.tls_ms,
+            ws_ms: m.ws_ms,
+            inner_ms: m.inner_ms,
+            http_status: m.http_status.map(i64::from),
+            error: m.error.clone(),
+            rank: i as i64 + 1,
+        })
+        .collect();
+    let params_json = format!(
+        "{{\"domain\":\"{}\",\"target\":\"{}\",\"samples\":{},\"concurrency\":{}}}",
+        params.domain, params.target_host, params.samples, concurrency
+    );
+    let finished_at = utc_now_string();
+    let status = if cancelled { "cancelled" } else { "done" }.to_string();
+    let _ = tokio::task::spawn_blocking(move || {
+        store.insert_e2e_run(
+            started_at,
+            finished_at,
+            network_label,
+            params_json,
+            status,
+            rows,
+        )
+    })
+    .await;
+    let _ = send_event(&tx, &cancel, JobEvent::E2eFinished(Box::new(summary))).await;
 }
 
 #[cfg(test)]

@@ -49,9 +49,11 @@ best Cloudflare **entry x exit** combination for a free backup line:
 entry IP scanning with colo detection, exit ProxyIP evaluation,
 combination ranking, config export and scheduled re-checks. It sells
 line diagnosis/optimization, not nodes. GUI-first; all five pages
-landed (v0.6.8): entry scan, config export (edgetunnel/V2rayN/Clash),
-exit evaluation, combination ranking with one-click optimize, and
-scheduled monitor re-checks with history trend. Global task progress
+landed (v0.7.0): entry scan, config export (edgetunnel/V2rayN/Clash),
+exit evaluation, combination ranking with one-click optimize,
+scheduled monitor re-checks with history trend, and an end-to-end
+true-connection probe (entry x exit matrix over WS+VLESS, with the
+no-ProxyIP direct baseline ranked alongside pinned ProxyIPs). Global task progress
 stays visible in the top bar across pages. The app icon is generated
 from Rust code at build time, so the repo is text-only.
 

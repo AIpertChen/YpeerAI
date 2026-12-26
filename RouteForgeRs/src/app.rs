@@ -9,10 +9,11 @@ use crate::engine::{combine, decimate, Combination, EntryCand, ExitCand};
 use crate::export::{generate, ExportEntry, ExportFormat, ExportParams};
 use crate::fonts::heading_font;
 use crate::probe::{EntryCandidate, EntryMeasurement, EntryScanParams};
+use crate::probe_e2e::{proxyip_path, E2eCandidate, E2eMeasurement, E2eParams, DEFAULT_E2E_TARGET};
 use crate::probe_exit::{
     parse_targets, ExitMeasurement, ExitScanParams, DEFAULT_EXIT_SOURCES, DEFAULT_TARGETS,
 };
-use crate::runtime::{ExitSummary, JobEvent, JobHandle, ScanSummary, WorkerRuntime};
+use crate::runtime::{E2eSummary, ExitSummary, JobEvent, JobHandle, ScanSummary, WorkerRuntime};
 use crate::store::{CombinationRow, DbHandle, LatestRun};
 use egui::{Align, Color32, Layout, RichText};
 use std::time::Instant;
@@ -154,6 +155,13 @@ pub struct Settings {
     /// Local db only: never uploaded, and the db is gitignored /
     /// never part of the repository sync.
     pub export_uuid: String,
+    /// End-to-end probe (v0.7.0): node domain (empty = fall back to
+    /// export domain / verification host), target host, concurrency,
+    /// samples per combination. Persisted like every other setting.
+    pub e2e_domain: String,
+    pub e2e_target: String,
+    pub e2e_concurrency: usize,
+    pub e2e_samples: usize,
 }
 
 impl Settings {
@@ -191,6 +199,10 @@ impl Settings {
             export_include_unverified: store.get_setting_or("export_include_unverified", "0")
                 == "1",
             export_uuid: store.get_setting_or("export_uuid", ""),
+            e2e_domain: store.get_setting_or("e2e_domain", ""),
+            e2e_target: store.get_setting_or("e2e_target", DEFAULT_E2E_TARGET),
+            e2e_concurrency: parse_usize("e2e_concurrency", 16),
+            e2e_samples: parse_usize("e2e_samples", 3),
         }
     }
 
@@ -243,6 +255,13 @@ impl Settings {
             ),
             ("export_max_ms".to_string(), self.export_max_ms.to_string()),
             ("export_uuid".to_string(), self.export_uuid.clone()),
+            ("e2e_domain".to_string(), self.e2e_domain.clone()),
+            ("e2e_target".to_string(), self.e2e_target.clone()),
+            (
+                "e2e_concurrency".to_string(),
+                self.e2e_concurrency.to_string(),
+            ),
+            ("e2e_samples".to_string(), self.e2e_samples.to_string()),
             (
                 "export_include_unverified".to_string(),
                 if self.export_include_unverified {
@@ -272,6 +291,7 @@ enum TaskKind {
     Exit,
     Optimize,
     Monitor,
+    E2e,
 }
 
 impl TaskKind {
@@ -281,6 +301,7 @@ impl TaskKind {
             TaskKind::Exit => "出口测评",
             TaskKind::Optimize => "一键优化",
             TaskKind::Monitor => "监控复测",
+            TaskKind::E2e => "端到端实测",
         }
     }
 }
@@ -374,6 +395,12 @@ pub struct RouteForgeApp {
     optimize_stage: Option<usize>,
     combinations: Vec<Combination>,
     combine_meta: String,
+    /// End-to-end combination measurements (v0.7.0), streamed during
+    /// a run and restored from `e2e_results` on startup.
+    e2e_rows: Vec<E2eMeasurement>,
+    e2e_meta: String,
+    last_e2e_summary: Option<E2eSummary>,
+    selected_e2e: Option<usize>,
     next_monitor_at: Option<Instant>,
     monitor_banner: Option<String>,
     monitor_logs: Vec<(String, String, String, bool)>,
@@ -555,6 +582,47 @@ impl RouteForgeApp {
         } else {
             "已从 SQLite 恢复最近一次组合推荐（估算=入口实测+地区距离档位，非实测）".to_string()
         };
+        let e2e_rows: Vec<E2eMeasurement> = store
+            .latest_e2e_results(200)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|r| E2eMeasurement {
+                entry_ip: r.entry_ip,
+                entry_port: r.entry_port,
+                colo: r.colo,
+                proxyip: r.proxyip,
+                proxy_country: r.proxy_country,
+                phase: r.phase.clamp(0, 255) as u8,
+                target_host: r.target_host,
+                samples_ms: Vec::new(),
+                median_ms: r.median_ms,
+                p95_ms: r.p95_ms,
+                ok_count: r.ok_count.max(0) as usize,
+                attempts: r.attempts.max(0) as usize,
+                tcp_ms: r.tcp_ms,
+                tls_ms: r.tls_ms,
+                ws_ms: r.ws_ms,
+                inner_ms: r.inner_ms,
+                http_status: r.http_status.map(|v| v as u16),
+                error: r.error,
+            })
+            .collect();
+        let e2e_meta = if e2e_rows.is_empty() {
+            String::new()
+        } else {
+            match store.latest_run_of_kind("e2e").ok().flatten() {
+                Some(run) => format!(
+                    "端到端实测数据 · {} · 网络标注：{}",
+                    run.started_at,
+                    if run.network_label.is_empty() {
+                        "未标注"
+                    } else {
+                        &run.network_label
+                    }
+                ),
+                None => "已从 SQLite 恢复最近一次端到端实测".to_string(),
+            }
+        };
         let (history_entry, history_combine) = store.history().unwrap_or_default();
         let monitor_logs = store.monitor_logs(12).unwrap_or_default();
         Self {
@@ -583,6 +651,10 @@ impl RouteForgeApp {
             optimize_stage: None,
             combinations,
             combine_meta,
+            e2e_rows,
+            e2e_meta,
+            last_e2e_summary: None,
+            selected_e2e: None,
             next_monitor_at: None,
             monitor_banner: None,
             monitor_logs,
@@ -617,6 +689,7 @@ impl RouteForgeApp {
         let Some(job) = &self.job else { return };
         let mut dirty = false;
         let mut exit_dirty = false;
+        let mut e2e_dirty = false;
         loop {
             match job.events.try_recv() {
                 Ok(JobEvent::Note(note)) => {
@@ -864,6 +937,72 @@ impl RouteForgeApp {
                     self.refresh_history();
                     break;
                 }
+                Ok(JobEvent::E2eMeasured(m)) => {
+                    if let Some(slot) = self.e2e_rows.iter_mut().find(|r| {
+                        r.entry_ip == m.entry_ip
+                            && r.entry_port == m.entry_port
+                            && r.proxyip == m.proxyip
+                            && r.phase == m.phase
+                    }) {
+                        *slot = *m;
+                    } else {
+                        self.e2e_rows.push(*m);
+                    }
+                    e2e_dirty = true;
+                }
+                Ok(JobEvent::E2eFinished(summary)) => {
+                    let baseline = self.best_e2e_baseline().and_then(|m| m.median_ms);
+                    let best_proxy = self.best_e2e_proxyip().and_then(|m| m.median_ms);
+                    let verdict = match (baseline, best_proxy) {
+                        (Some(b), Some(px)) if b <= px => format!(
+                            "Worker直连基线最优 {b:.0}ms ≤ ProxyIP 最优 {px:.0}ms：本轮直连不慢于指定 ProxyIP"
+                        ),
+                        (Some(b), Some(px)) => format!(
+                            "ProxyIP 最优 {px:.0}ms < Worker直连基线 {b:.0}ms：本轮指定 ProxyIP 更快"
+                        ),
+                        (Some(b), None) => {
+                            format!("Worker直连基线最优 {b:.0}ms（本轮无可用 ProxyIP 组合对比）")
+                        }
+                        (None, Some(px)) => {
+                            format!("ProxyIP 最优 {px:.0}ms（Worker直连基线本轮未通）")
+                        }
+                        (None, None) => "本轮无可用端到端组合".to_string(),
+                    };
+                    self.status_note = format!(
+                        "{}端到端实测完成：组合 {}，可用 {}，耗时 {:.1}s。最优 {}（{}）。{}",
+                        if summary.cancelled {
+                            "已停止。"
+                        } else {
+                            ""
+                        },
+                        summary.total,
+                        summary.ok,
+                        summary.elapsed_ms as f64 / 1000.0,
+                        summary
+                            .best_median_ms
+                            .map(|v| format!("{v:.0}ms"))
+                            .unwrap_or_else(|| "暂无".to_string()),
+                        summary.best_label.as_deref().unwrap_or("暂无"),
+                        verdict,
+                    );
+                    self.e2e_meta = format!(
+                        "端到端实测数据 · {} · 网络标注：{}",
+                        summary.started_at,
+                        if self.settings.network_label.is_empty() {
+                            "未标注"
+                        } else {
+                            &self.settings.network_label
+                        }
+                    );
+                    self.last_task_note = format!(
+                        "端到端实测 {} · 可用 {}/{} · {}",
+                        summary.started_at, summary.ok, summary.total, verdict
+                    );
+                    self.last_e2e_summary = Some(*summary);
+                    e2e_dirty = true;
+                    self.finish_task();
+                    break;
+                }
                 Ok(JobEvent::Failed(msg)) => {
                     self.status_note = format!("任务失败：{msg}");
                     self.last_task_note = format!("任务失败：{msg}");
@@ -886,6 +1025,9 @@ impl RouteForgeApp {
                     .partial_cmp(&a.score.unwrap_or(f64::MIN))
                     .unwrap_or(std::cmp::Ordering::Equal)
             });
+        }
+        if e2e_dirty {
+            sort_e2e_rows(&mut self.e2e_rows);
         }
         if exit_dirty {
             self.exit_rows.sort_by(|a, b| {
@@ -1020,6 +1162,212 @@ impl RouteForgeApp {
                 .map(|c| format!("{:.0}ms", c.est_total_ms))
                 .unwrap_or_else(|| "暂无".into())
         );
+    }
+
+    /// Effective node domain for the end-to-end probe: explicit e2e
+    /// domain, else export domain, else a non-default verification
+    /// host. Never guesses the user's real domain into defaults.
+    fn e2e_effective_domain(&self) -> String {
+        let explicit = crate::probe::normalize_host(&self.settings.e2e_domain);
+        if !explicit.is_empty() {
+            return explicit;
+        }
+        let export = crate::probe::normalize_host(&self.settings.export_domain);
+        if !export.is_empty() {
+            return export;
+        }
+        let test = crate::probe::normalize_host(&self.settings.test_host);
+        if !test.is_empty() && test != "www.cloudflare.com" {
+            return test;
+        }
+        String::new()
+    }
+
+    /// Best phase-1 combination overall (baseline included).
+    fn best_e2e(&self) -> Option<&E2eMeasurement> {
+        self.e2e_rows
+            .iter()
+            .filter(|m| m.phase == 1 && m.median_ms.is_some())
+            .min_by(|a, b| {
+                a.median_ms
+                    .unwrap_or(f64::MAX)
+                    .partial_cmp(&b.median_ms.unwrap_or(f64::MAX))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+    }
+
+    /// Best baseline combination: no ProxyIP specified (path `/`).
+    fn best_e2e_baseline(&self) -> Option<&E2eMeasurement> {
+        self.e2e_rows
+            .iter()
+            .filter(|m| m.phase == 1 && m.proxyip.is_none() && m.median_ms.is_some())
+            .min_by(|a, b| {
+                a.median_ms
+                    .unwrap_or(f64::MAX)
+                    .partial_cmp(&b.median_ms.unwrap_or(f64::MAX))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+    }
+
+    /// Best pinned-ProxyIP combination.
+    fn best_e2e_proxyip(&self) -> Option<&E2eMeasurement> {
+        self.e2e_rows
+            .iter()
+            .filter(|m| m.phase == 1 && m.proxyip.is_some() && m.median_ms.is_some())
+            .min_by(|a, b| {
+                a.median_ms
+                    .unwrap_or(f64::MAX)
+                    .partial_cmp(&b.median_ms.unwrap_or(f64::MAX))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+    }
+
+    /// End-to-end true-connection run (v0.7.0): staged elimination,
+    /// baseline (no ProxyIP) ranked alongside pinned ProxyIPs.
+    fn start_e2e(&mut self) {
+        if self.scan_state != ScanState::Idle {
+            return;
+        }
+        let domain = self.e2e_effective_domain();
+        if domain.is_empty() {
+            self.status_note =
+                "端到端实测需要节点域名：先在组合页填你的 edgetunnel 域名（或在导出页填域名后自动带入）"
+                    .to_string();
+            return;
+        }
+        if crate::probe_e2e::parse_uuid(&self.settings.export_uuid).is_none() {
+            self.status_note =
+                "端到端实测需要节点 UUID：先到配置导出页填入（只存本机数据库，重启自动回填）"
+                    .to_string();
+            self.page = Page::ConfigMonitor;
+            return;
+        }
+        if self.showing_sample || self.entry_rows.is_empty() {
+            self.status_note = "端到端实测需要先完成入口扫描".to_string();
+            return;
+        }
+        let Some(runtime) = &self.runtime else {
+            self.status_note = "后台运行时不可用，无法实测".to_string();
+            return;
+        };
+        // Candidate entries: verified first (score order), else best
+        // measured; cap 12 for the screening phase.
+        let has_verified = self.entry_rows.iter().any(|m| m.verified());
+        let entries: Vec<E2eCandidate> = self
+            .entry_rows
+            .iter()
+            .filter(|m| m.tcp_median_ms.is_some())
+            .filter(|m| !has_verified || m.verified())
+            .take(12)
+            .map(|m| E2eCandidate {
+                entry_ip: m.ip.clone(),
+                entry_port: m.port,
+                colo: m.colo.clone(),
+                proxyip: None,
+                proxy_country: None,
+                phase: 0,
+            })
+            .collect();
+        if entries.is_empty() {
+            self.status_note = "没有可用入口候选：先重新扫描入口".to_string();
+            return;
+        }
+        // Pinned exits: reachable ProxyIPs from the exit evaluation,
+        // CN excluded (meaningless as a proxy exit), deduped, cap 8.
+        // Empty is fine: the baseline still runs on its own.
+        let mut proxyips: Vec<(String, Option<String>)> = Vec::new();
+        for m in &self.exit_rows {
+            if m.tcp_median_ms.is_none() || m.country() == Some("CN") {
+                continue;
+            }
+            let host_port = format!("{}:{}", m.host, m.port);
+            if proxyips.iter().any(|(h, _)| h == &host_port) {
+                continue;
+            }
+            proxyips.push((host_port, m.country().map(|c| c.to_string())));
+            if proxyips.len() >= 8 {
+                break;
+            }
+        }
+        self.settings.e2e_domain = domain.clone();
+        self.settings.e2e_target = crate::probe::normalize_host(&self.settings.e2e_target);
+        if self.settings.e2e_target.is_empty() {
+            self.settings.e2e_target = DEFAULT_E2E_TARGET.to_string();
+        }
+        self.settings.e2e_concurrency = self.settings.e2e_concurrency.clamp(1, 64);
+        self.settings.e2e_samples = self.settings.e2e_samples.clamp(1, 5);
+        self.save_settings();
+        let params = E2eParams {
+            domain: domain.clone(),
+            uuid: self.settings.export_uuid.clone(),
+            target_host: self.settings.e2e_target.clone(),
+            target_port: 443,
+            samples: self.settings.e2e_samples,
+            concurrency: self.settings.e2e_concurrency,
+        };
+        self.e2e_rows.clear();
+        self.e2e_meta = String::new();
+        self.selected_e2e = None;
+        self.progress = 0.0;
+        self.status_note = format!(
+            "端到端实测启动：{} 个入口筛选 → Top 5 ×（Worker直连基线 + {} 个 ProxyIP）…",
+            entries.len(),
+            proxyips.len()
+        );
+        self.job = Some(runtime.spawn_e2e(
+            params,
+            entries,
+            proxyips,
+            self.store.clone(),
+            self.settings.network_label.clone(),
+        ));
+        self.scan_state = ScanState::Running;
+        self.job_kind = Some(TaskKind::E2e);
+        self.task = Some(TaskProgress::new(
+            TaskKind::E2e,
+            &["入口端到端筛选", "入口×出口组合（含直连基线）"],
+        ));
+    }
+
+    /// Export one measured combination: preselect its entry and pin
+    /// the exit in the WS path (`/proxyip=host:port`, or `/` for the
+    /// baseline), then jump to the export page as V2rayN format.
+    fn export_e2e_row(&mut self, index: usize) {
+        let Some(row) = self.e2e_rows.get(index).cloned() else {
+            return;
+        };
+        if !self
+            .entry_rows
+            .iter()
+            .any(|m| m.ip == row.entry_ip && m.port == row.entry_port)
+        {
+            self.status_note = format!(
+                "入口 {}:{} 不在最近扫描结果中：重新扫描入口后再导出该组合",
+                row.entry_ip, row.entry_port
+            );
+            return;
+        }
+        let domain = self.e2e_effective_domain();
+        if !domain.is_empty() {
+            self.settings.export_domain = domain;
+        }
+        self.settings.export_path = match &row.proxyip {
+            Some(host_port) => match host_port.rsplit_once(':') {
+                Some((host, port)) => proxyip_path(Some((host, port.parse().unwrap_or(443)))),
+                None => proxyip_path(Some((host_port.as_str(), 443))),
+            },
+            None => proxyip_path(None),
+        };
+        self.settings.export_format = ExportFormat::V2rayN;
+        self.export_only_ip = Some(row.entry_ip.clone());
+        self.save_settings();
+        self.status_note = format!(
+            "已按端到端组合预选入口 {} → {}，导出路径 {}",
+            row.entry_ip,
+            row.exit_label(),
+            self.settings.export_path
+        );
+        self.page = Page::ConfigMonitor;
     }
 
     /// Compute Top-5 combinations from current entry/exit rows and
@@ -1281,6 +1629,25 @@ impl RouteForgeApp {
     fn save_settings(&self) {
         self.settings.save(&self.store);
     }
+}
+
+/// Rank end-to-end rows: phase-1 matrix first, successful before
+/// failed, fastest median first. The baseline (no ProxyIP) ranks in
+/// the same order as pinned ProxyIPs — same metric, same table.
+fn sort_e2e_rows(rows: &mut [E2eMeasurement]) {
+    rows.sort_by(|a, b| {
+        b.phase.cmp(&a.phase).then_with(|| {
+            a.median_ms
+                .is_none()
+                .cmp(&b.median_ms.is_none())
+                .then_with(|| {
+                    a.median_ms
+                        .unwrap_or(f64::MAX)
+                        .partial_cmp(&b.median_ms.unwrap_or(f64::MAX))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+        })
+    });
 }
 
 /// Design-system visuals. Built once and installed for BOTH egui themes:
@@ -2619,6 +2986,10 @@ impl RouteForgeApp {
         };
         let best_exit = self.exit_rows.iter().find(|m| m.tcp_median_ms.is_some());
         let best_combo = self.combinations.first();
+        // End-to-end measurement outranks the estimate (v0.7.0).
+        let best_e2e = self.best_e2e().cloned();
+        let best_baseline = self.best_e2e_baseline().cloned();
+        let best_proxy = self.best_e2e_proxyip().cloned();
         ui.columns(4, |cols| {
             match &best_card {
                 Some((value, sub)) => {
@@ -2642,35 +3013,75 @@ impl RouteForgeApp {
                 ),
                 None => stat_card(&mut cols[1], "最优出口", "— —", "出口测评后显示", ACCENT2),
             }
-            match best_combo {
-                Some(c) => stat_card(
+            match &best_e2e {
+                Some(m) => stat_card(
                     &mut cols[2],
-                    "组合估算（入口+地区距离）",
-                    &format!("{:.0} ms", c.est_total_ms),
+                    "端到端最优（实测）",
+                    &format!("{:.0} ms", m.median_ms.unwrap_or(0.0)),
                     &format!(
-                        "{} → {}（地区距离估算，非实测）",
-                        c.colo.as_deref().unwrap_or("入口"),
-                        c.exit_country.as_deref().unwrap_or("出口")
+                        "{}（{}）→ {} · p95 {}",
+                        m.entry_ip,
+                        m.colo.as_deref().unwrap_or("UNK"),
+                        m.exit_label(),
+                        m.p95_ms
+                            .map(|v| format!("{v:.0}ms"))
+                            .unwrap_or_else(|| "暂无".to_string())
                     ),
                     ACCENT,
                 ),
-                None => stat_card(
-                    &mut cols[2],
-                    "组合估算（入口+地区距离）",
-                    "暂无",
-                    "组合计算后显示",
-                    ACCENT,
-                ),
+                None => match best_combo {
+                    Some(c) => stat_card(
+                        &mut cols[2],
+                        "组合估算（入口+地区距离）",
+                        &format!("{:.0} ms", c.est_total_ms),
+                        &format!(
+                            "{} → {}（地区距离估算，非实测）",
+                            c.colo.as_deref().unwrap_or("入口"),
+                            c.exit_country.as_deref().unwrap_or("出口")
+                        ),
+                        ACCENT,
+                    ),
+                    None => stat_card(
+                        &mut cols[2],
+                        "组合估算（入口+地区距离）",
+                        "暂无",
+                        "组合计算后显示",
+                        ACCENT,
+                    ),
+                },
             }
-            match best_combo {
-                Some(c) => stat_card(
+            match (&best_baseline, &best_proxy) {
+                (Some(b), Some(px)) => {
+                    let (bm, pm) = (b.median_ms.unwrap_or(0.0), px.median_ms.unwrap_or(0.0));
+                    stat_card(
+                        &mut cols[3],
+                        "直连基线 vs ProxyIP（实测）",
+                        if bm <= pm {
+                            "直连不慢"
+                        } else {
+                            "ProxyIP 更快"
+                        },
+                        &format!("基线 {bm:.0}ms · ProxyIP 最优 {pm:.0}ms"),
+                        ACCENT2,
+                    )
+                }
+                (Some(b), None) => stat_card(
                     &mut cols[3],
-                    "综合评分",
-                    &format!("{:.0}", c.score),
-                    "入口 × 出口加权",
+                    "直连基线（实测）",
+                    &format!("{:.0} ms", b.median_ms.unwrap_or(0.0)),
+                    "本轮无可用 ProxyIP 组合对比",
                     ACCENT2,
                 ),
-                None => stat_card(&mut cols[3], "综合评分", "暂无", "入口 × 出口加权", ACCENT2),
+                _ => match best_combo {
+                    Some(c) => stat_card(
+                        &mut cols[3],
+                        "综合评分",
+                        &format!("{:.0}", c.score),
+                        "入口 × 出口加权",
+                        ACCENT2,
+                    ),
+                    None => stat_card(&mut cols[3], "综合评分", "暂无", "入口 × 出口加权", ACCENT2),
+                },
             }
         });
         ui.add_space(SP3);
@@ -2743,6 +3154,24 @@ impl RouteForgeApp {
             ui.label(RichText::new(entry_note).size(13.5).color(TEXT_MUTED));
             ui.add_space(SP1);
             ui.label(RichText::new(exit_note).size(13.5).color(TEXT_MUTED));
+            let e2e_note = match &self.last_e2e_summary {
+                Some(s) => format!(
+                    "端到端实测 {} · 可用 {}/{} · 最优 {}（{}）",
+                    s.started_at,
+                    s.ok,
+                    s.total,
+                    s.best_median_ms
+                        .map(|v| format!("{v:.0}ms"))
+                        .unwrap_or_else(|| "暂无".into()),
+                    s.best_label.as_deref().unwrap_or("暂无")
+                ),
+                None if !self.e2e_rows.is_empty() => {
+                    format!("端到端实测：{}", self.e2e_meta)
+                }
+                None => "端到端实测：暂无完成记录（组合页启动）".to_string(),
+            };
+            ui.add_space(SP1);
+            ui.label(RichText::new(e2e_note).size(13.5).color(TEXT_MUTED));
         });
         ui.add_space(SP3);
         ui.horizontal(|ui| {
@@ -3632,6 +4061,313 @@ impl RouteForgeApp {
         }
     }
 
+    /// End-to-end true-connection section (v0.7.0) on the combine
+    /// page: controls, baseline explanation, ranked results table.
+    /// The baseline combination (no ProxyIP specified, path `/`)
+    /// ranks in the same table/metric as pinned ProxyIPs.
+    fn page_combine_e2e_section(&mut self, ui: &mut egui::Ui) {
+        let idle = self.scan_state == ScanState::Idle;
+        let running_e2e = self.job_kind == Some(TaskKind::E2e) && !idle;
+        let mut start_clicked = false;
+        let mut stop_clicked = false;
+        let mut export_index: Option<usize> = None;
+        let mut clicked_row: Option<usize> = None;
+        let mut changed = false;
+        let selected = self.selected_e2e;
+        panel(ui, |ui| {
+            ui.horizontal(|ui| {
+                section_title(ui, "端到端实测组合（真连）");
+                ui.add_space(SP3);
+                let meta = if self.e2e_rows.is_empty() {
+                    "工具自己当客户端真连：入口 IP → TLS/WS → VLESS → 出口 → 目标站，测首字节"
+                        .to_string()
+                } else {
+                    self.e2e_meta.clone()
+                };
+                ui.label(RichText::new(meta).size(FONT_SMALL).color(TEXT_MUTED));
+            });
+            ui.add_space(SP2);
+            ui.label(
+                RichText::new(
+                    "每组合真连测 TTFB 中位数/p95 排名。出口用 WS 路径 /proxyip=<host:port> 按连接指定（部署版本是否支持以实测为准）；                     「Worker直连基线（不指定ProxyIP）」路径为 /，走 Worker 后台当前出口——后台未设 PROXYIP 时即 Worker 直连，设了则是后台出口。                     基线与各 ProxyIP 同表同口径排名，直连是否更快用实测回答。UUID 用导出页已存本机库的，不上传。",
+                )
+                .size(13.5)
+                .color(TEXT_MUTED),
+            );
+            if crate::probe_e2e::parse_uuid(&self.settings.export_uuid).is_none() {
+                ui.add_space(SP2);
+                warn_banner(
+                    ui,
+                    "尚未填节点 UUID：先到配置导出页填入（只存本机数据库，重启自动回填），再回来跑端到端实测。",
+                );
+            }
+            ui.add_space(SP3);
+            ui.horizontal(|ui| {
+                form_label(ui, 68.0, "节点域名");
+                let hint = if self.settings.export_domain.trim().is_empty() {
+                    "你的 edgetunnel 域名".to_string()
+                } else {
+                    self.settings.export_domain.clone()
+                };
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.settings.e2e_domain)
+                            .desired_width(250.0)
+                            .hint_text(hint),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+                form_label(ui, 68.0, "目标站");
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.settings.e2e_target)
+                            .desired_width(170.0)
+                            .hint_text(DEFAULT_E2E_TARGET),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+                form_label(ui, 44.0, "并发");
+                if ui
+                    .add(egui::DragValue::new(&mut self.settings.e2e_concurrency).range(1..=64))
+                    .changed()
+                {
+                    changed = true;
+                }
+                form_label(ui, 68.0, "每组合采样");
+                if ui
+                    .add(egui::DragValue::new(&mut self.settings.e2e_samples).range(1..=5))
+                    .changed()
+                {
+                    changed = true;
+                }
+            });
+            ui.add_space(SP3);
+            ui.horizontal(|ui| {
+                if primary_button(
+                    ui,
+                    if running_e2e {
+                        "端到端实测运行中…"
+                    } else {
+                        "开始端到端实测"
+                    },
+                    idle,
+                )
+                .clicked()
+                {
+                    start_clicked = true;
+                }
+                if secondary_button(ui, "停止实测", running_e2e).clicked() {
+                    stop_clicked = true;
+                }
+                if ui.available_width() > 430.0 {
+                    ui.add_space(SP2);
+                    ui.label(
+                        RichText::new(
+                            "先筛入口（基线）→ Top 5 入口 ×（直连基线 + 各国 ProxyIP）矩阵",
+                        )
+                        .size(FONT_SMALL)
+                        .color(TEXT_MUTED),
+                    );
+                }
+            });
+            if let Some(task) = &self.task {
+                if task.kind == TaskKind::E2e {
+                    ui.add_space(SP2);
+                    segmented_progress(ui, &task.phases, task.current);
+                }
+            }
+            ui.add_space(SP3);
+            if self.e2e_rows.is_empty() {
+                ui.label(
+                    RichText::new(
+                        "暂无端到端结果：先完成入口扫描（有出口测评数据时自动带入各国 ProxyIP；没有也能只测直连基线）。",
+                    )
+                    .size(FONT_BODY)
+                    .color(TEXT_FAINT),
+                );
+            } else {
+                // Ranked table: phase-1 matrix first (baseline in the
+                // same ranking), then phase-0 screening rows.
+                ui.horizontal(|ui| {
+                    cell(ui, 40.0, Align::Min, "#", TEXT_FAINT, FONT_SMALL, true);
+                    cell(ui, 200.0, Align::Min, "入口", TEXT_FAINT, FONT_SMALL, true);
+                    cell(ui, 300.0, Align::Min, "出口", TEXT_FAINT, FONT_SMALL, true);
+                    cell(
+                        ui,
+                        92.0,
+                        Align::Max,
+                        "TTFB 中位",
+                        TEXT_FAINT,
+                        FONT_SMALL,
+                        true,
+                    );
+                    cell(ui, 80.0, Align::Max, "p95", TEXT_FAINT, FONT_SMALL, true);
+                    cell(
+                        ui,
+                        64.0,
+                        Align::Center,
+                        "成功",
+                        TEXT_FAINT,
+                        FONT_SMALL,
+                        true,
+                    );
+                    cell(
+                        ui,
+                        230.0,
+                        Align::Min,
+                        "阶段中位 TCP/TLS/WS/内层",
+                        TEXT_FAINT,
+                        FONT_SMALL,
+                        true,
+                    );
+                    cell(ui, 150.0, Align::Min, "状态", TEXT_FAINT, FONT_SMALL, true);
+                });
+                egui::ScrollArea::vertical()
+                    .id_salt("e2e_rows")
+                    .max_height(300.0)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for (i, m) in self.e2e_rows.iter().enumerate() {
+                            let baseline = m.proxyip.is_none();
+                            let row_color = if m.phase == 0 {
+                                TEXT_FAINT
+                            } else if baseline {
+                                ACCENT
+                            } else {
+                                TEXT
+                            };
+                            let row_resp = ui.horizontal(|ui| {
+                                cell(
+                                    ui,
+                                    40.0,
+                                    Align::Min,
+                                    &format!("{}", i + 1),
+                                    row_color,
+                                    FONT_TABLE,
+                                    selected == Some(i),
+                                );
+                                cell(
+                                    ui,
+                                    200.0,
+                                    Align::Min,
+                                    &format!(
+                                        "{}:{}（{}）{}",
+                                        m.entry_ip,
+                                        m.entry_port,
+                                        m.colo.as_deref().unwrap_or("UNK"),
+                                        if m.phase == 0 { " · 筛选" } else { "" }
+                                    ),
+                                    row_color,
+                                    FONT_TABLE,
+                                    selected == Some(i),
+                                );
+                                cell(
+                                    ui,
+                                    300.0,
+                                    Align::Min,
+                                    &m.exit_label(),
+                                    row_color,
+                                    FONT_TABLE,
+                                    baseline && m.phase == 1,
+                                );
+                                cell(
+                                    ui,
+                                    92.0,
+                                    Align::Max,
+                                    &m.median_ms
+                                        .map(|v| format!("{v:.0}ms"))
+                                        .unwrap_or_else(|| "—".to_string()),
+                                    row_color,
+                                    FONT_TABLE,
+                                    true,
+                                );
+                                cell(
+                                    ui,
+                                    80.0,
+                                    Align::Max,
+                                    &m.p95_ms
+                                        .map(|v| format!("{v:.0}ms"))
+                                        .unwrap_or_else(|| "—".to_string()),
+                                    row_color,
+                                    FONT_TABLE,
+                                    false,
+                                );
+                                cell(
+                                    ui,
+                                    64.0,
+                                    Align::Center,
+                                    &format!("{}/{}", m.ok_count, m.attempts),
+                                    row_color,
+                                    FONT_TABLE,
+                                    false,
+                                );
+                                let stage = |v: Option<f64>| {
+                                    v.map(|x| format!("{x:.0}"))
+                                        .unwrap_or_else(|| "—".to_string())
+                                };
+                                cell(
+                                    ui,
+                                    230.0,
+                                    Align::Min,
+                                    &format!(
+                                        "{} / {} / {} / {} ms",
+                                        stage(m.tcp_ms),
+                                        stage(m.tls_ms),
+                                        stage(m.ws_ms),
+                                        stage(m.inner_ms)
+                                    ),
+                                    TEXT_MUTED,
+                                    FONT_TABLE,
+                                    false,
+                                );
+                                cell(
+                                    ui,
+                                    150.0,
+                                    Align::Min,
+                                    &match (&m.error, m.http_status) {
+                                        (Some(e), _) => e.clone(),
+                                        (None, Some(code)) => format!("HTTP {code}"),
+                                        (None, None) => "ok".to_string(),
+                                    },
+                                    if m.error.is_some() { WARN } else { TEXT_MUTED },
+                                    FONT_TABLE,
+                                    false,
+                                );
+                                if m.phase == 1
+                                    && m.median_ms.is_some()
+                                    && ui.button("用此组合导出").clicked()
+                                {
+                                    export_index = Some(i);
+                                }
+                            });
+                            if row_resp.response.interact(egui::Sense::click()).clicked() {
+                                clicked_row = Some(i);
+                            }
+                        }
+                    });
+            }
+        });
+        if changed {
+            self.save_settings();
+        }
+        if let Some(i) = clicked_row {
+            self.selected_e2e = toggle_selection(self.selected_e2e, i);
+        }
+        if start_clicked {
+            self.start_e2e();
+        }
+        if stop_clicked {
+            self.cancel_job();
+        }
+        if let Some(i) = export_index {
+            self.export_e2e_row(i);
+        }
+    }
+
     fn page_combine(&mut self, ui: &mut egui::Ui) {
         // Compact control strip: buttons + segmented progress (v0.6.1);
         // combination cards below own the rest of the page.
@@ -3668,7 +4404,7 @@ impl RouteForgeApp {
             });
             ui.add_space(SP2);
             match &self.task {
-                Some(task) if task.kind == TaskKind::Optimize => {
+                Some(task) if task.kind == TaskKind::Optimize || task.kind == TaskKind::E2e => {
                     segmented_progress(ui, &task.phases, task.current);
                 }
                 _ => segmented_progress(
@@ -3714,8 +4450,10 @@ impl RouteForgeApp {
                 warn_banner(ui, &diag);
             }
         }
+        self.page_combine_e2e_section(ui);
+        ui.add_space(SP3);
         ui.horizontal(|ui| {
-            section_title(ui, "Top 5 组合推荐");
+            section_title(ui, "Top 5 组合推荐（估算）");
             ui.add_space(SP3);
             let meta = if self.combinations.is_empty() {
                 "尚无组合：先完成入口扫描与出口测评，或点一键全自动优化".to_string()
@@ -3732,7 +4470,7 @@ impl RouteForgeApp {
             });
         });
         ui.add_space(SP2);
-        let cards_h = ui.available_height().max(160.0);
+        let cards_h = ui.available_height().clamp(160.0, 520.0);
         enum Act {
             Copy(String, &'static str),
         }
@@ -4432,6 +5170,65 @@ mod tests {
         assert!(s.contains("proxyip.example.net"));
         assert!(s.contains("132ms"));
     }
+    #[test]
+    fn e2e_settings_persist() {
+        let db = DbHandle::open_in_memory().unwrap();
+        let mut settings = Settings::load(&db);
+        assert_eq!(settings.e2e_domain, "");
+        assert_eq!(settings.e2e_target, DEFAULT_E2E_TARGET);
+        assert_eq!(settings.e2e_concurrency, 16);
+        assert_eq!(settings.e2e_samples, 3);
+        settings.e2e_domain = "node.example.com".to_string();
+        settings.e2e_target = "example.org".to_string();
+        settings.e2e_concurrency = 8;
+        settings.e2e_samples = 5;
+        settings.save(&db);
+        let restored = Settings::load(&db);
+        assert_eq!(restored.e2e_domain, "node.example.com");
+        assert_eq!(restored.e2e_target, "example.org");
+        assert_eq!(restored.e2e_concurrency, 8);
+        assert_eq!(restored.e2e_samples, 5);
+    }
+
+    #[test]
+    fn e2e_baseline_ranks_with_proxyips() {
+        // The no-ProxyIP baseline is a first-class combination in the
+        // same ranking: a faster baseline outranks pinned ProxyIPs,
+        // and phase-0 screening rows sort after the phase-1 matrix.
+        let mk = |proxyip: Option<&str>, phase: u8, median: Option<f64>| E2eMeasurement {
+            entry_ip: "192.0.2.1".into(),
+            entry_port: 443,
+            colo: Some("HKG".into()),
+            proxyip: proxyip.map(|v| v.to_string()),
+            proxy_country: proxyip.map(|_| "SG".to_string()),
+            phase,
+            target_host: DEFAULT_E2E_TARGET.into(),
+            samples_ms: Vec::new(),
+            median_ms: median,
+            p95_ms: median,
+            ok_count: usize::from(median.is_some()),
+            attempts: 1,
+            tcp_ms: None,
+            tls_ms: None,
+            ws_ms: None,
+            inner_ms: None,
+            http_status: median.map(|_| 200),
+            error: median.is_none().then(|| "ws:closed".to_string()),
+        };
+        let mut rows = vec![
+            mk(Some("proxyip.sg.example.net:443"), 1, Some(216.0)),
+            mk(None, 0, Some(120.0)),
+            mk(None, 1, Some(180.0)),
+            mk(Some("proxyip.jp.example.net:443"), 1, None),
+        ];
+        sort_e2e_rows(&mut rows);
+        assert_eq!(rows[0].proxyip, None, "faster baseline ranks first");
+        assert_eq!(rows[0].median_ms, Some(180.0));
+        assert_eq!(rows[1].median_ms, Some(216.0));
+        assert!(rows[2].median_ms.is_none(), "failed matrix row next");
+        assert_eq!(rows[3].phase, 0, "screening row last");
+    }
+
     #[test]
     fn theme_is_dark_in_both_egui_slots() {
         // Regression (v0.6.1 Windows field report): egui follows the OS
