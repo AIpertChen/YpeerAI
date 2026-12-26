@@ -201,7 +201,18 @@ impl Settings {
             export_uuid: store.get_setting_or("export_uuid", ""),
             e2e_domain: store.get_setting_or("e2e_domain", ""),
             e2e_target: store.get_setting_or("e2e_target", DEFAULT_E2E_TARGET),
-            e2e_concurrency: parse_usize("e2e_concurrency", 16),
+            // v0.7.2: default 4 (16 full-chain tunnels at once
+            // throttled each other in the field). A stored legacy
+            // 16 from the old default is capped once; the user can
+            // raise it again in the UI afterwards.
+            e2e_concurrency: {
+                let stored = parse_usize("e2e_concurrency", 4);
+                if store.get_setting_or("e2e_concurrency_v72", "0") != "1" && stored > 4 {
+                    4
+                } else {
+                    stored
+                }
+            },
             e2e_samples: parse_usize("e2e_samples", 3),
         }
     }
@@ -262,6 +273,7 @@ impl Settings {
                 self.e2e_concurrency.to_string(),
             ),
             ("e2e_samples".to_string(), self.e2e_samples.to_string()),
+            ("e2e_concurrency_v72".to_string(), "1".to_string()),
             (
                 "export_include_unverified".to_string(),
                 if self.export_include_unverified {
@@ -1193,9 +1205,9 @@ impl RouteForgeApp {
             .iter()
             .filter(|m| m.phase == 1 && m.rank_ms().is_some())
             .min_by(|a, b| {
-                a.rank_ms()
+                a.adjusted_rank_ms()
                     .unwrap_or(f64::MAX)
-                    .partial_cmp(&b.rank_ms().unwrap_or(f64::MAX))
+                    .partial_cmp(&b.adjusted_rank_ms().unwrap_or(f64::MAX))
                     .unwrap_or(std::cmp::Ordering::Equal)
             })
     }
@@ -1206,9 +1218,9 @@ impl RouteForgeApp {
             .iter()
             .filter(|m| m.phase == 1 && m.proxyip.is_none() && m.rank_ms().is_some())
             .min_by(|a, b| {
-                a.rank_ms()
+                a.adjusted_rank_ms()
                     .unwrap_or(f64::MAX)
-                    .partial_cmp(&b.rank_ms().unwrap_or(f64::MAX))
+                    .partial_cmp(&b.adjusted_rank_ms().unwrap_or(f64::MAX))
                     .unwrap_or(std::cmp::Ordering::Equal)
             })
     }
@@ -1219,9 +1231,9 @@ impl RouteForgeApp {
             .iter()
             .filter(|m| m.phase == 1 && m.proxyip.is_some() && m.rank_ms().is_some())
             .min_by(|a, b| {
-                a.rank_ms()
+                a.adjusted_rank_ms()
                     .unwrap_or(f64::MAX)
-                    .partial_cmp(&b.rank_ms().unwrap_or(f64::MAX))
+                    .partial_cmp(&b.adjusted_rank_ms().unwrap_or(f64::MAX))
                     .unwrap_or(std::cmp::Ordering::Equal)
             })
     }
@@ -1284,7 +1296,7 @@ impl RouteForgeApp {
         if self.settings.e2e_target.is_empty() {
             self.settings.e2e_target = DEFAULT_E2E_TARGET.to_string();
         }
-        self.settings.e2e_concurrency = self.settings.e2e_concurrency.clamp(1, 64);
+        self.settings.e2e_concurrency = self.settings.e2e_concurrency.clamp(1, 16);
         self.settings.e2e_samples = self.settings.e2e_samples.clamp(1, 5);
         self.save_settings();
         let params = E2eParams {
@@ -1627,13 +1639,13 @@ impl RouteForgeApp {
 fn sort_e2e_rows(rows: &mut [E2eMeasurement]) {
     rows.sort_by(|a, b| {
         b.phase.cmp(&a.phase).then_with(|| {
-            a.rank_ms()
+            a.adjusted_rank_ms()
                 .is_none()
-                .cmp(&b.rank_ms().is_none())
+                .cmp(&b.adjusted_rank_ms().is_none())
                 .then_with(|| {
-                    a.rank_ms()
+                    a.adjusted_rank_ms()
                         .unwrap_or(f64::MAX)
-                        .partial_cmp(&b.rank_ms().unwrap_or(f64::MAX))
+                        .partial_cmp(&b.adjusted_rank_ms().unwrap_or(f64::MAX))
                         .unwrap_or(std::cmp::Ordering::Equal)
                 })
         })
@@ -4190,7 +4202,7 @@ impl RouteForgeApp {
                 }
                 form_label(ui, 44.0, "并发");
                 if ui
-                    .add(egui::DragValue::new(&mut self.settings.e2e_concurrency).range(1..=64))
+                    .add(egui::DragValue::new(&mut self.settings.e2e_concurrency).range(1..=16))
                     .changed()
                 {
                     changed = true;
@@ -4415,6 +4427,9 @@ impl RouteForgeApp {
                                     150.0,
                                     Align::Min,
                                     &match (&m.error, m.http_status) {
+                                        (Some(e), Some(code)) if m.ok_count > 0 => {
+                                            format!("HTTP {code} · 部分失败 {e} · 已降权")
+                                        }
                                         (Some(e), _) => e.clone(),
                                         (None, Some(code)) if m.steady_dual_pass() => {
                                             format!("HTTP {code} · 稳态双达标")
@@ -5265,7 +5280,7 @@ mod tests {
         let mut settings = Settings::load(&db);
         assert_eq!(settings.e2e_domain, "");
         assert_eq!(settings.e2e_target, DEFAULT_E2E_TARGET);
-        assert_eq!(settings.e2e_concurrency, 16);
+        assert_eq!(settings.e2e_concurrency, 4);
         assert_eq!(settings.e2e_samples, 3);
         settings.e2e_domain = "node.example.com".to_string();
         settings.e2e_target = "example.org".to_string();

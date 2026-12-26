@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.7.2 — e2e probe contention + metric fixes (field fix)
+
+Field matrix still read ~628ms steady vs 216ms single-node, with
+mass inner-tls/ws timeouts at concurrency 16.
+
+- E2E concurrency default 16 -> 4 (legacy stored 16 capped once,
+  UI adjustable 1..=16); screening and matrix limited separately
+  (screen <=4, matrix half, <=4).
+- Steady-state HEAD now targets /generate_204 on gstatic/google
+  (same endpoint V2rayN/Xray real delay uses) instead of HEAD /
+  on www.google.com; one uncounted warm-up round per tunnel.
+- Explicit flush after WS upgrade, VLESS frame, pump frames and
+  HEAD writes; frame reader no longer pops byte-by-byte.
+  (TCP_NODELAY was already set; steady rounds already reused the
+  inner TLS connection — verified in code, now also by a mock
+  delay-injection test: 50ms injected, median must land 45-90ms.)
+- Ranking penalizes low success rate (2/3 x1.25, 1/3 x1.5);
+  timeout samples never enter medians; partial-failure rows show
+  HTTP status plus the error and the penalty label.
+- Delivered as `RouteForgeRs-v0.7.2.exe` plus `.zip`.
+
 ## 0.7.1 — steady-state e2e metric + candidate tiering (field fix)
 
 - Root cause 1 (metric): every v0.7.0 sample rebuilt TCP+TLS+WS+

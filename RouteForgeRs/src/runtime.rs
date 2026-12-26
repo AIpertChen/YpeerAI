@@ -1059,7 +1059,13 @@ async fn run_e2e(
 ) {
     let started = Instant::now();
     let started_at = utc_now_string();
-    let concurrency = params.concurrency.clamp(1, 64);
+    let concurrency = params.concurrency.clamp(1, 16);
+    // v0.7.2: screening and matrix limited separately; the matrix
+    // (same entries x many exits against one Worker) runs at half
+    // the screening concurrency. Field data at 16-way full-chain
+    // concurrency showed mass inner-tls/ws timeouts.
+    let screen_concurrency = concurrency.min(4);
+    let matrix_concurrency = (concurrency / 2).clamp(1, 4);
 
     async fn measure_batch(
         candidates: Vec<E2eCandidate>,
@@ -1144,9 +1150,13 @@ async fn run_e2e(
     }
 
     fn rank_key(m: &E2eMeasurement) -> (bool, f64) {
-        // Successful first, then fastest steady-state median
-        // (cold TTFB only as pre-v0.7.1 fallback).
-        (m.rank_ms().is_none(), m.rank_ms().unwrap_or(f64::MAX))
+        // Successful first, then fastest success-rate-adjusted
+        // steady-state median (v0.7.2: 1/3-connected rows are
+        // penalized, timeouts never enter the median itself).
+        (
+            m.adjusted_rank_ms().is_none(),
+            m.adjusted_rank_ms().unwrap_or(f64::MAX),
+        )
     }
 
     // Phase 0: entry screening on the default exit (2 samples).
@@ -1168,14 +1178,14 @@ async fn run_e2e(
             "端到端筛选：{} 个入口 × Worker直连基线（不指定ProxyIP，目标 {}，并发 {}）…",
             screen_candidates.len(),
             params.target_host,
-            concurrency
+            screen_concurrency
         )),
     )
     .await;
     let (mut screen, mut cancelled) = measure_batch(
         screen_candidates,
         &screen_params,
-        concurrency,
+        screen_concurrency,
         0,
         "入口端到端筛选",
         &tx,
@@ -1262,7 +1272,7 @@ async fn run_e2e(
         let (rows, c) = measure_batch(
             candidates,
             &params,
-            concurrency,
+            matrix_concurrency,
             1,
             "入口×ProxyIP 组合",
             &tx,

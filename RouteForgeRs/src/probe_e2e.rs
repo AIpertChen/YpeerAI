@@ -28,7 +28,18 @@ use tokio::sync::Mutex;
 use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_rustls::TlsConnector;
 
-pub const DEFAULT_E2E_TARGET: &str = "www.google.com";
+pub const DEFAULT_E2E_TARGET: &str = "www.gstatic.com";
+
+/// Request path for the steady-state HEAD. The default target uses
+/// /generate_204 — the same lightweight endpoint V2rayN/Xray real
+/// delay probes — instead of HEAD / on www.google.com, whose
+/// redirect/header processing inflated every round trip (v0.7.2).
+pub fn target_path(host: &str) -> &'static str {
+    match host {
+        "www.gstatic.com" | "www.google.com" | "connectivitycheck.gstatic.com" => "/generate_204",
+        _ => "/",
+    }
+}
 
 /// WebSocket path selecting a per-connection ProxyIP exit
 /// (edgetunnel documented form). `None` = Worker default exit.
@@ -181,6 +192,25 @@ impl E2eMeasurement {
         self.steady_median_ms.or(self.median_ms)
     }
 
+    /// Success rate over cold-start attempts (0..=1).
+    pub fn success_rate(&self) -> f64 {
+        if self.attempts == 0 {
+            0.0
+        } else {
+            self.ok_count as f64 / self.attempts as f64
+        }
+    }
+
+    /// Ranking value with a success-rate penalty (v0.7.2): timeout
+    /// samples never enter the median, but a combination that only
+    /// connected 1/3 must not outrank a reliable one on that single
+    /// lucky sample. Penalty: rate 1.0 -> x1, 2/3 -> x1.25,
+    /// 1/3 -> x1.5, 0 -> x1.75.
+    pub fn adjusted_rank_ms(&self) -> Option<f64> {
+        self.rank_ms()
+            .map(|ms| ms * (1.0 + 0.75 * (1.0 - self.success_rate())))
+    }
+
     /// Dual gates on the steady-state metric (median <=130, p95 <300).
     pub fn steady_dual_pass(&self) -> bool {
         match (self.steady_median_ms, self.steady_p95_ms) {
@@ -225,12 +255,16 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     let http = format!(
-        "HEAD / HTTP/1.1\r\nHost: {host}\r\nUser-Agent: RouteForgeRs\r\nConnection: keep-alive\r\n\r\n"
+        "HEAD {} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: RouteForgeRs\r\nConnection: keep-alive\r\n\r\n",
+        target_path(host)
     );
-    tokio::time::timeout(timeout, inner.write_all(http.as_bytes()))
-        .await
-        .map_err(|_| "target:timeout".to_string())?
-        .map_err(|e| classify_io_error("target-write", &e))?;
+    tokio::time::timeout(timeout, async {
+        inner.write_all(http.as_bytes()).await?;
+        inner.flush().await
+    })
+    .await
+    .map_err(|_| "target:timeout".to_string())?
+    .map_err(|e| classify_io_error("target-write", &e))?;
     loop {
         if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
             let head = String::from_utf8_lossy(&buf[..pos]).into_owned();
@@ -296,12 +330,7 @@ struct FrameReader<R> {
 
 impl<R: tokio::io::AsyncRead + Unpin> FrameReader<R> {
     async fn read_exact(&mut self, n: usize) -> std::io::Result<Vec<u8>> {
-        let mut out = Vec::with_capacity(n);
-        while out.len() < n {
-            if let Some(b) = self.buf.pop_front() {
-                out.push(b);
-                continue;
-            }
+        while self.buf.len() < n {
             let mut chunk = [0u8; 8192];
             let read = self.reader.read(&mut chunk).await?;
             if read == 0 {
@@ -312,7 +341,7 @@ impl<R: tokio::io::AsyncRead + Unpin> FrameReader<R> {
             }
             self.buf.extend(&chunk[..read]);
         }
-        Ok(out)
+        Ok(self.buf.drain(..n).collect())
     }
 
     /// Next complete message: (opcode, payload). Fragmented data
@@ -418,10 +447,13 @@ async fn sample_once(
         "GET {path} HTTP/1.1\r\nHost: {}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nUser-Agent: RouteForgeRs\r\n\r\n",
         params.domain
     );
-    tokio::time::timeout(timeout, tls.write_all(upgrade.as_bytes()))
-        .await
-        .map_err(|_| "ws:timeout".to_string())?
-        .map_err(|e| classify_io_error("ws-write", &e))?;
+    tokio::time::timeout(timeout, async {
+        tls.write_all(upgrade.as_bytes()).await?;
+        tls.flush().await
+    })
+    .await
+    .map_err(|_| "ws:timeout".to_string())?
+    .map_err(|e| classify_io_error("ws-write", &e))?;
     let mut raw: Vec<u8> = Vec::new();
     let head_end = loop {
         if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
@@ -454,10 +486,13 @@ async fn sample_once(
     let inner_started = Instant::now();
     let request = vless_request(uuid, &params.target_host, params.target_port);
     let frame = encode_frame(0x2, &request, Some(mask_key()));
-    tokio::time::timeout(timeout, tls.write_all(&frame))
-        .await
-        .map_err(|_| "vless:timeout".to_string())?
-        .map_err(|e| classify_io_error("vless-write", &e))?;
+    tokio::time::timeout(timeout, async {
+        tls.write_all(&frame).await?;
+        tls.flush().await
+    })
+    .await
+    .map_err(|_| "vless:timeout".to_string())?
+    .map_err(|e| classify_io_error("vless-write", &e))?;
 
     // Pump WS frames <-> a duplex stream the inner TLS client rides.
     let (tls_read, tls_write) = tokio::io::split(tls);
@@ -475,7 +510,7 @@ async fn sample_once(
                 Ok(n) => {
                     let frame = encode_frame(0x2, &chunk[..n], Some(mask_key()));
                     let mut w = up_writer.lock().await;
-                    if w.write_all(&frame).await.is_err() {
+                    if w.write_all(&frame).await.is_err() || w.flush().await.is_err() {
                         break;
                     }
                 }
@@ -522,6 +557,7 @@ async fn sample_once(
                     let frame = encode_frame(0xA, &payload, Some(mask_key()));
                     let mut w = down_writer.lock().await;
                     let _ = w.write_all(&frame).await;
+                    let _ = w.flush().await;
                 }
                 Ok((0x8, _)) => break,
                 Ok(_) => {}
@@ -569,6 +605,9 @@ async fn sample_once(
     // Steady state: repeated HEAD round trips inside the established
     // tunnel. No TCP/TLS/WS/VLESS setup is repaid, matching what a
     // client reports as current delay on a live node.
+    // One uncounted warm-up round: the first reuse can still pay
+    // Worker/target wake-up costs that are not steady state.
+    let _ = head_round_trip(&mut inner, &params.target_host, timeout, &mut rx_buf).await;
     let mut steady_ms = Vec::new();
     for _ in 0..STEADY_ROUNDS {
         let t = Instant::now();
@@ -753,6 +792,9 @@ mod tests {
         Good,
         WsReject,
         TargetHang,
+        /// Fixed 50ms server-side delay per HEAD response: the
+        /// probe's own overhead must stay negligible against it.
+        Delay50,
     }
 
     struct MockServer {
@@ -892,6 +934,9 @@ mod tests {
                         loop {
                             if let Some(pos) = pending.windows(4).position(|w| w == b"\r\n\r\n") {
                                 pending.drain(..pos + 4);
+                                if mode == MockMode::Delay50 {
+                                    tokio::time::sleep(Duration::from_millis(50)).await;
+                                }
                                 if mode == MockMode::TargetHang {
                                     tokio::time::sleep(Duration::from_secs(3)).await;
                                     break;
@@ -972,6 +1017,41 @@ mod tests {
         assert_eq!(
             *server.seen_path.lock().await,
             "/proxyip=proxyip.sg.example.net:443"
+        );
+    }
+
+    #[test]
+    fn adjusted_rank_penalizes_low_success_rate() {
+        let mut m = E2eMeasurement::failed(&mock_cand(443, None), "www.gstatic.com", 3, "x".into());
+        m.steady_median_ms = Some(200.0);
+        m.ok_count = 3;
+        assert_eq!(m.adjusted_rank_ms(), Some(200.0));
+        m.ok_count = 2;
+        assert_eq!(m.adjusted_rank_ms(), Some(250.0));
+        m.ok_count = 1;
+        assert_eq!(m.adjusted_rank_ms(), Some(300.0));
+        assert_eq!(target_path("www.gstatic.com"), "/generate_204");
+        assert_eq!(target_path("example.com"), "/");
+    }
+
+    #[tokio::test]
+    async fn mock_e2e_probe_overhead_negligible_vs_50ms_delay() {
+        let uuid = "00000000-0000-4000-8000-000000000001";
+        let server = start_mock(MockMode::Delay50, parse_uuid(uuid).unwrap()).await;
+        let mut params = mock_params(uuid);
+        params.samples = 1;
+        let m = probe_e2e_with(
+            &server.connector,
+            mock_cand(server.port, None),
+            params,
+            Duration::from_secs(2),
+        )
+        .await;
+        assert_eq!(m.ok_count, 1, "error: {:?}", m.error);
+        let median = m.steady_median_ms.expect("steady median");
+        assert!(
+            (45.0..=90.0).contains(&median),
+            "steady median {median}ms vs injected 50ms: probe overhead too high"
         );
     }
 

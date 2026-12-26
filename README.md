@@ -49,7 +49,7 @@ best Cloudflare **entry x exit** combination for a free backup line:
 entry IP scanning with colo detection, exit ProxyIP evaluation,
 combination ranking, config export and scheduled re-checks. It sells
 line diagnosis/optimization, not nodes. GUI-first; all five pages
-landed (v0.7.1): entry scan, config export (edgetunnel/V2rayN/Clash),
+landed (v0.7.2): entry scan, config export (edgetunnel/V2rayN/Clash),
 exit evaluation, combination ranking with one-click optimize,
 scheduled monitor re-checks with history trend, and an end-to-end
 true-connection probe (entry x exit matrix over WS+VLESS, with the

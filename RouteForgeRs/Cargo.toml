@@ -1,6 +1,6 @@
 [package]
 name = "routeforgers"
-version = "0.7.1"
+version = "0.7.2"
 edition = "2021"
 description = "RouteForgeRs - Cloudflare entry x exit route optimizer (diagnostics tool, no proxy service)"
 license = "MIT"

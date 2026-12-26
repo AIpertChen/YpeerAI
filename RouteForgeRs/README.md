@@ -13,7 +13,7 @@ not provide any proxy service.
 
 ## Status
 
-GUI-first development. Current stage **G5 + v0.7.1** (entry + export + exit + combination + monitoring + end-to-end true-connection probe wired; feature-complete): native GUI
+GUI-first development. Current stage **G5 + v0.7.2** (entry + export + exit + combination + monitoring + end-to-end true-connection probe wired; feature-complete): native GUI
 (egui/eframe, no WebView), five pages (Dashboard / Entry Scan / Exit Test /
 Combine / Config & Monitor), dark theme, SQLite-backed settings. Entry
 scanning is real; remaining data areas show clearly labelled sample data
@@ -34,7 +34,7 @@ until their stage wires in:
 
 Exactly two files: one portable executable, delivered with a
 versioned file name (`RouteForgeRs-vX.Y.Z.exe`, e.g.
-`RouteForgeRs-v0.7.1.exe`, so new and old builds can sit side by side
+`RouteForgeRs-v0.7.2.exe`, so new and old builds can sit side by side
 without overwriting each other), plus a `routeforgers.db` (SQLite)
 created next to it on first run and shared by every version in the
 same directory. No installer,
@@ -157,7 +157,7 @@ node measures. Acceptance still uses the measured entry dual gates
 evaluation -> combination with a three-segment progress bar, and the
 dashboard cards show the real best entry/exit/combination.
 
-## End-to-end true-connection probe (v0.7.1)
+## End-to-end true-connection probe (v0.7.2)
 
 On the Combine page the tool acts as the client and measures the
 full route per combination: TCP -> TLS (SNI/Host = your node
