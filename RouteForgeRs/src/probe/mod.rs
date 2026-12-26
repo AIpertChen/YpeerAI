@@ -459,58 +459,52 @@ async fn https_get_via_ip_with(
     Ok((status, body, tls_ms))
 }
 
-/// Time a full HTTPS request through a fixed IP with SNI = host:
-/// TCP + TLS + HTTP until response headers complete. Returns
-/// (status, total_ms). Used for ProxyIP target-matrix probes where the
-/// IP is the ProxyIP and the SNI selects the forwarded target.
-pub async fn https_probe_timing(
-    ip: IpAddr,
-    port: u16,
-    host: &str,
-    path: &str,
-) -> Result<(u16, f64), String> {
+/// Normalize a user-typed host: strips scheme, path, port and trailing
+/// dot, lowercases. Pasting "https://node.example.cc/" as the
+/// verification domain must not silently break SNI (v0.6.2 field fix).
+pub fn normalize_host(raw: &str) -> String {
+    let mut h = raw.trim().to_ascii_lowercase();
+    for scheme in ["https://", "http://"] {
+        if let Some(rest) = h.strip_prefix(scheme) {
+            h = rest.to_string();
+        }
+    }
+    if let Some((host, _)) = h.split_once('/') {
+        h = host.to_string();
+    }
+    if let Some((host, _)) = h.rsplit_once(':') {
+        if !host.is_empty() {
+            h = host.to_string();
+        }
+    }
+    h.trim_end_matches('.').to_string()
+}
+
+/// Time ONE connection + TLS handshake through a fixed IP with
+/// SNI = host, returning total ms (TCP connect + TLS handshake).
+///
+/// v0.6.2 timing definition: this used to also send an HTTP GET and
+/// wait for response headers, so target-site server processing,
+/// redirects and heavy pages inflated the "exit latency" to 1.3s+
+/// (user field report: SG exit leg 1286ms). Latency means the
+/// connection round trips, not the target's time-to-first-byte.
+/// Failed/timed-out attempts return Err and never enter the median.
+pub async fn https_probe_timing(ip: IpAddr, port: u16, host: &str) -> Result<f64, String> {
+    const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
     let connector = tls_connector();
     let addr = SocketAddr::new(ip, port);
     let started = Instant::now();
-    let tcp = tokio::time::timeout(TLS_TIMEOUT, TcpStream::connect(addr))
+    let tcp = tokio::time::timeout(PROBE_TIMEOUT, TcpStream::connect(addr))
         .await
         .map_err(|_| "tcp:timeout".to_string())?
         .map_err(|e| classify_io_error("tcp", &e))?;
     let server_name =
         ServerName::try_from(host.to_string()).map_err(|_| "tls:bad-host".to_string())?;
-    let mut tls = tokio::time::timeout(TLS_TIMEOUT, connector.connect(server_name, tcp))
+    tokio::time::timeout(PROBE_TIMEOUT, connector.connect(server_name, tcp))
         .await
         .map_err(|_| "tls:timeout".to_string())?
         .map_err(|e| classify_io_error("tls", &e))?;
-    let req = format!(
-        "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: RouteForgeRs\r\nAccept: */*\r\nConnection: close\r\n\r\n"
-    );
-    tls.write_all(req.as_bytes())
-        .await
-        .map_err(|e| classify_io_error("http-write", &e))?;
-    let mut raw = Vec::with_capacity(4096);
-    let mut buf = [0u8; 4096];
-    loop {
-        match tokio::time::timeout(TLS_TIMEOUT, tls.read(&mut buf)).await {
-            Ok(Ok(0)) => break,
-            Ok(Ok(n)) => {
-                raw.extend_from_slice(&buf[..n]);
-                if find_subslice(&raw, b"\r\n\r\n").is_some() || raw.len() > 65536 {
-                    break;
-                }
-            }
-            Ok(Err(e)) => return Err(classify_io_error("http-read", &e)),
-            Err(_) => return Err("http:timeout".to_string()),
-        }
-    }
-    let total_ms = started.elapsed().as_secs_f64() * 1000.0;
-    let head = String::from_utf8_lossy(&raw).into_owned();
-    let status: u16 = head
-        .split_whitespace()
-        .nth(1)
-        .and_then(|v| v.parse().ok())
-        .ok_or_else(|| "http:bad-response".to_string())?;
-    Ok((status, total_ms))
+    Ok(started.elapsed().as_secs_f64() * 1000.0)
 }
 
 /// Fetch the official Cloudflare IPv4 ranges (normal DNS + TLS).
@@ -608,6 +602,11 @@ pub async fn probe_fine(mut m: EntryMeasurement, test_host: &str) -> EntryMeasur
             m.tls_ms = Some(tls_ms);
             m.http_ok = true;
             m.colo = parse_trace_colo(&String::from_utf8_lossy(&body));
+            if m.colo.is_none() {
+                // Verified, but trace carried no colo: say so instead
+                // of a bare "unknown" landing (v0.6.2).
+                m.error = Some("trace:no-colo".to_string());
+            }
         }
         Ok((status, _, tls_ms)) => {
             // Any HTTP response proves TLS+HTTP path works for this SNI.
@@ -622,6 +621,8 @@ pub async fn probe_fine(mut m: EntryMeasurement, test_host: &str) -> EntryMeasur
                 Ok((_, _, tls_ms)) => {
                     m.tls_ms = Some(tls_ms);
                     m.http_ok = true;
+                    // Keep the trace failure as the colo-unknown reason.
+                    m.error = Some(format!("trace:{e}"));
                 }
                 Err(_) => {
                     m.error = Some(e);
@@ -735,6 +736,17 @@ mod tests {
         .unwrap();
         assert_eq!(old.fine_count, 100);
         assert_eq!(old.test_host, "www.cloudflare.com");
+    }
+
+    #[test]
+    fn normalize_host_strips_scheme_path_port() {
+        assert_eq!(
+            normalize_host("https://Node.Example.cc/"),
+            "node.example.cc"
+        );
+        assert_eq!(normalize_host(" node.example.cc:443 "), "node.example.cc");
+        assert_eq!(normalize_host("www.cloudflare.com."), "www.cloudflare.com");
+        assert_eq!(normalize_host(""), "");
     }
 
     #[test]

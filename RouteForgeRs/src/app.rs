@@ -49,8 +49,10 @@ mod token {
     pub const BG_HOVER: Color32 = Color32::from_rgb(0x2B, 0x34, 0x6E);
     pub const BG_SELECTED: Color32 = Color32::from_rgb(0x3A, 0x31, 0x8C);
     pub const ROW_ALT: Color32 = Color32::from_rgb(0x16, 0x1C, 0x42);
-    pub const BORDER: Color32 = Color32::from_rgb(0x36, 0x42, 0x84);
-    pub const BORDER_SOFT: Color32 = Color32::from_rgb(0x26, 0x2F, 0x5E);
+    pub const BORDER: Color32 = Color32::from_rgb(0x2A, 0x34, 0x68);
+    // Separator/border lines: only slightly lighter than the panel
+    // background, low contrast (v0.6.2 user feedback: lines too bright).
+    pub const BORDER_SOFT: Color32 = Color32::from_rgb(0x1D, 0x24, 0x4A);
     pub const TEXT: Color32 = Color32::from_rgb(0xED, 0xF0, 0xFF);
     pub const TEXT_MUTED: Color32 = Color32::from_rgb(0x9D, 0xA7, 0xCC);
     pub const TEXT_FAINT: Color32 = Color32::from_rgb(0x6E, 0x78, 0xA3);
@@ -509,6 +511,7 @@ impl RouteForgeApp {
                 entry_ip: r.entry_ip,
                 entry_port: r.entry_port,
                 colo: r.colo,
+                colo_note: None,
                 entry_median_ms: r.entry_median_ms,
                 exit_host: r.exit_host,
                 exit_country: r.exit_country,
@@ -883,6 +886,10 @@ impl RouteForgeApp {
     }
 
     fn start_entry_scan_inner(&mut self, in_optimize: bool) {
+        // Persist whatever is currently typed (incl. verification host)
+        // so one-click optimize uses the same domain the user sees.
+        self.settings.test_host = crate::probe::normalize_host(&self.settings.test_host);
+        self.save_settings();
         let Some(runtime) = &self.runtime else {
             self.status_note = "后台运行时不可用，无法扫描".to_string();
             return;
@@ -994,6 +1001,7 @@ impl RouteForgeApp {
                     ip: m.ip.clone(),
                     port: m.port,
                     colo: m.colo.clone(),
+                    colo_note: colo_note(m),
                     median_ms,
                     score: m.score.unwrap_or(0.0),
                 })
@@ -1008,7 +1016,7 @@ impl RouteForgeApp {
                 country: m.country().map(|c| c.to_string()),
                 exit_ip: m.exit_ip.clone(),
                 tcp_median_ms: m.tcp_median_ms,
-                target_avg_ms: m.target_avg_ms(),
+                target_median_ms: m.target_median_ms(),
                 score: m.score.unwrap_or(0.0),
             })
             .collect();
@@ -1019,10 +1027,16 @@ impl RouteForgeApp {
             self.status_note = self.combine_meta.clone();
             return;
         }
+        let best_est = self.combinations.first().map(|c| c.est_total_ms);
         self.combine_meta = format!(
-            "基于 {} 个入口 × {} 个出口计算 · 预估总延迟为模型估算，验收仍看入口实测中位数",
+            "基于 {} 个入口 × {} 个出口计算 · 出口段=经 ProxyIP 到目标的连接+TLS 中位数（失败目标不计）· 预估为模型估算，验收仍看入口实测中位数{}",
             entries.len(),
-            exits.len()
+            exits.len(),
+            if best_est.is_some_and(|v| v > 500.0) {
+                " · ⚠ 当前最优预估仍 >500ms，出口段异常慢，不建议使用"
+            } else {
+                ""
+            }
         );
         let rows: Vec<CombinationRow> = self
             .combinations
@@ -1209,13 +1223,23 @@ impl RouteForgeApp {
     }
 }
 
-pub fn apply_theme(ctx: &egui::Context) {
+/// Design-system visuals. Built once and installed for BOTH egui themes:
+/// egui keeps separate dark/light styles and follows the OS theme by
+/// default, so writing only the "current" style (set_visuals) left the
+/// light style untouched — on a light-mode Windows desktop the menu bar,
+/// popups, text edits and selectable labels flipped to default white
+/// while explicitly-framed panels stayed dark (v0.6.1 field report).
+/// Locking the theme to Dark plus installing the same visuals for both
+/// slots makes the UI identical regardless of the OS setting.
+fn design_visuals() -> egui::Visuals {
     let mut visuals = egui::Visuals::dark();
+    visuals.dark_mode = true;
     visuals.panel_fill = BG_PANEL;
     visuals.window_fill = BG_APP;
     visuals.extreme_bg_color = BG_INPUT;
     visuals.text_edit_bg_color = Some(BG_INPUT);
     visuals.weak_text_color = Some(TEXT_MUTED);
+    visuals.weak_text_alpha = 0.75;
     visuals.faint_bg_color = BG_CARD;
     visuals.code_bg_color = BG_INPUT;
     visuals.hyperlink_color = ACCENT;
@@ -1225,9 +1249,22 @@ pub fn apply_theme(ctx: &egui::Context) {
     visuals.window_corner_radius = egui::CornerRadius::same(RADIUS_CARD);
     visuals.menu_corner_radius = egui::CornerRadius::same(10);
     visuals.window_stroke = egui::Stroke::new(1.0_f32, BORDER_SOFT);
+    visuals.window_highlight_topmost = false;
     visuals.warn_fg_color = WARN;
     visuals.error_fg_color = Color32::from_rgb(0xFF, 0x7A, 0x90);
+    visuals.disabled_alpha = 0.55;
+    visuals.text_cursor.stroke = egui::Stroke::new(1.5_f32, ACCENT);
+    let shadow = egui::Shadow {
+        offset: [0, 6],
+        blur: 18,
+        spread: 0,
+        color: Color32::from_black_alpha(140),
+    };
+    visuals.window_shadow = shadow;
+    visuals.popup_shadow = shadow;
     // Widget states: rest / hover / pressed / open, clearly separated.
+    // Menu buttons, popup items, checkboxes, selectable labels, sliders
+    // and scroll-bar handles all read from these five states.
     let w = &mut visuals.widgets;
     w.noninteractive.bg_fill = BG_CARD;
     w.noninteractive.weak_bg_fill = BG_CARD;
@@ -1254,39 +1291,49 @@ pub fn apply_theme(ctx: &egui::Context) {
     w.open.bg_stroke = egui::Stroke::new(1.0_f32, ACCENT);
     w.open.fg_stroke = egui::Stroke::new(1.0_f32, Color32::WHITE);
     w.open.corner_radius = egui::CornerRadius::same(RADIUS_CTRL);
-    ctx.set_visuals(visuals);
+    visuals
+}
 
-    let mut style = (*ctx.style()).clone();
-    style.spacing.item_spacing = egui::vec2(SP3, SP2);
-    style.spacing.button_padding = egui::vec2(SP4, SP2);
-    style.spacing.window_margin = egui::Margin::same(14);
-    style.spacing.interact_size = egui::vec2(48.0, 26.0);
-    style.spacing.slider_width = 260.0;
-    style.spacing.slider_rail_height = 6.0;
-    style.spacing.combo_width = 180.0;
-    style.spacing.icon_width = 18.0;
-    style.spacing.scroll = egui::style::ScrollStyle::thin();
-    style.spacing.scroll.bar_width = 8.0;
-    style.spacing.scroll.floating_width = 4.0;
-    style.spacing.scroll.foreground_color = false;
-    style
-        .text_styles
-        .insert(egui::TextStyle::Heading, heading_font(FONT_PAGE));
-    style
-        .text_styles
-        .insert(egui::TextStyle::Body, egui::FontId::proportional(FONT_BODY));
-    style.text_styles.insert(
-        egui::TextStyle::Button,
-        egui::FontId::proportional(FONT_BODY),
-    );
-    style.text_styles.insert(
-        egui::TextStyle::Small,
-        egui::FontId::proportional(FONT_SMALL),
-    );
-    style
-        .text_styles
-        .insert(egui::TextStyle::Monospace, egui::FontId::monospace(14.0));
-    ctx.set_style(style);
+pub fn apply_theme(ctx: &egui::Context) {
+    // Never follow the OS light/dark setting: this app has one theme.
+    ctx.set_theme(egui::Theme::Dark);
+    // Install for both slots anyway, so even if the preference is ever
+    // reset the light slot renders the same design system, not defaults.
+    ctx.set_visuals_of(egui::Theme::Dark, design_visuals());
+    ctx.set_visuals_of(egui::Theme::Light, design_visuals());
+
+    ctx.all_styles_mut(|style| {
+        style.spacing.item_spacing = egui::vec2(SP3, SP2);
+        style.spacing.button_padding = egui::vec2(SP4, SP2);
+        style.spacing.window_margin = egui::Margin::same(14);
+        style.spacing.menu_margin = egui::Margin::same(8);
+        style.spacing.interact_size = egui::vec2(48.0, 26.0);
+        style.spacing.slider_width = 260.0;
+        style.spacing.slider_rail_height = 6.0;
+        style.spacing.combo_width = 180.0;
+        style.spacing.icon_width = 18.0;
+        style.spacing.scroll = egui::style::ScrollStyle::thin();
+        style.spacing.scroll.bar_width = 8.0;
+        style.spacing.scroll.floating_width = 4.0;
+        style.spacing.scroll.foreground_color = false;
+        style
+            .text_styles
+            .insert(egui::TextStyle::Heading, heading_font(FONT_PAGE));
+        style
+            .text_styles
+            .insert(egui::TextStyle::Body, egui::FontId::proportional(FONT_BODY));
+        style.text_styles.insert(
+            egui::TextStyle::Button,
+            egui::FontId::proportional(FONT_BODY),
+        );
+        style.text_styles.insert(
+            egui::TextStyle::Small,
+            egui::FontId::proportional(FONT_SMALL),
+        );
+        style
+            .text_styles
+            .insert(egui::TextStyle::Monospace, egui::FontId::monospace(14.0));
+    });
 }
 
 // ---------- shared building blocks (tokens only) ----------
@@ -1545,9 +1592,21 @@ fn error_short(error: Option<&str>) -> &'static str {
         Some(e) if e.contains("cert") => "证书",
         Some(e) if e.contains("refused") => "拒绝",
         Some(e) if e.contains("unreachable") => "不可达",
+        Some(e) if e.contains("no-colo") => "无colo",
         Some(e) if e.contains("http") => "HTTP",
         Some(_) => "失败",
         None => "—",
+    }
+}
+
+/// Why an entry's colo is unknown, as a short label (None when known
+/// or not yet fine-probed). Shown in the entry table, dashboard and
+/// combination cards instead of a bare unknown (v0.6.2).
+fn colo_note(m: &EntryMeasurement) -> Option<String> {
+    match m.colo.as_deref() {
+        Some(c) if !c.is_empty() && c != "UNK" => None,
+        _ if m.fine_done => Some(error_short(m.error.as_deref()).to_string()),
+        _ => None,
     }
 }
 
@@ -1564,7 +1623,7 @@ fn entry_row_strings(rank: usize, m: &EntryMeasurement) -> [String; 9] {
     };
     let colo = match m.colo.as_deref() {
         Some(c) if !c.is_empty() && c != "UNK" => c.to_string(),
-        _ if m.fine_done => "UNK".to_string(),
+        _ if m.fine_done => format!("UNK·{}", error_short(m.error.as_deref())),
         _ => "未测".to_string(),
     };
     [
@@ -2329,7 +2388,11 @@ impl RouteForgeApp {
                     format!(
                         "{} · 落地 {} · 中位数验收 ≤130ms",
                         best.ip,
-                        best.colo.as_deref().unwrap_or("未知")
+                        match (&best.colo, colo_note(best)) {
+                            (Some(c), _) if !c.is_empty() && c != "UNK" => c.clone(),
+                            (_, Some(note)) => format!("未知（{note}）"),
+                            _ => "未知".to_string(),
+                        }
                     ),
                 )),
                 _ => None,
@@ -2873,8 +2936,9 @@ impl RouteForgeApp {
                                             | "不可达"
                                             | "HTTP"
                                             | "失败"
-                                            | "UNK"
-                                    ) {
+                                    )
+                                    || text.starts_with("UNK")
+                                {
                                     WARN
                                 } else if ci == 7 {
                                     ACCENT2
@@ -3132,6 +3196,13 @@ impl RouteForgeApp {
                 );
             });
         });
+        ui.label(
+            RichText::new(
+                "口径：每目标 3 次经 ProxyIP 的 TCP+TLS 连接中位数，超时/失败单独标错不计入延迟；出口段取各目标中位数的中位数",
+            )
+            .size(FONT_SMALL)
+            .color(TEXT_FAINT),
+        );
         ui.add_space(SP2);
         self.exit_table(ui);
     }
@@ -3445,7 +3516,7 @@ impl RouteForgeApp {
                                     ))
                                     .size(FONT_BODY)
                                     .strong()
-                                    .color(TEXT),
+                                    .color(if c.est_total_ms > 500.0 { WARN } else { TEXT }),
                                 );
                             });
                             ui.add_space(SP2);
@@ -3454,7 +3525,11 @@ impl RouteForgeApp {
                                     "入口 {}:{}（落地 {}，中位数 {:.0}ms） → 出口 {}（{}）",
                                     c.entry_ip,
                                     c.entry_port,
-                                    c.colo.as_deref().unwrap_or("未知"),
+                                    match (&c.colo, &c.colo_note) {
+                                        (Some(v), _) if !v.is_empty() && v != "UNK" => v.clone(),
+                                        (_, Some(note)) => format!("未知（{note}）"),
+                                        _ => "未知".to_string(),
+                                    },
                                     c.entry_median_ms,
                                     c.exit_host,
                                     c.exit_country.as_deref().unwrap_or("未知"),
@@ -3463,7 +3538,13 @@ impl RouteForgeApp {
                                 .color(TEXT),
                             );
                             ui.add_space(SP1);
-                            ui.label(RichText::new(&c.bottleneck).size(13.5).color(TEXT_MUTED));
+                            ui.label(RichText::new(&c.bottleneck).size(13.5).color(
+                                if c.est_total_ms > 500.0 {
+                                    WARN
+                                } else {
+                                    TEXT_MUTED
+                                },
+                            ));
                         });
                     let resp = frame.response.interact(egui::Sense::click());
                     if resp.clicked() {
@@ -3947,6 +4028,7 @@ mod tests {
             entry_ip: "172.64.1.2".into(),
             entry_port: 443,
             colo: Some("NRT".into()),
+            colo_note: None,
             entry_median_ms: 41.0,
             exit_host: "proxyip.example.net".into(),
             exit_country: Some("SG".into()),
@@ -3959,5 +4041,28 @@ mod tests {
         assert!(s.contains("172.64.1.2:443"));
         assert!(s.contains("proxyip.example.net"));
         assert!(s.contains("132ms"));
+    }
+    #[test]
+    fn theme_is_dark_in_both_egui_slots() {
+        // Regression (v0.6.1 Windows field report): egui follows the OS
+        // theme and keeps separate dark/light styles; writing only the
+        // current slot left menus/popups/inputs white on light-mode
+        // Windows. Both slots must carry the design system.
+        let ctx = egui::Context::default();
+        apply_theme(&ctx);
+        assert_eq!(ctx.theme(), egui::Theme::Dark);
+        for theme in [egui::Theme::Dark, egui::Theme::Light] {
+            let v = &ctx.style_of(theme).visuals;
+            assert!(v.dark_mode, "{theme:?} slot must be dark");
+            assert_eq!(v.panel_fill, BG_PANEL);
+            assert_eq!(v.window_fill, BG_APP);
+            assert_eq!(v.text_edit_bg_color, Some(BG_INPUT));
+            assert_eq!(
+                v.widgets.inactive.bg_fill,
+                Color32::from_rgb(0x24, 0x2C, 0x5E)
+            );
+            assert_eq!(v.widgets.open.bg_fill, BG_HOVER);
+            assert_eq!(v.selection.bg_fill, BG_SELECTED);
+        }
     }
 }

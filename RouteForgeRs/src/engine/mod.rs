@@ -110,14 +110,14 @@ pub fn country_bonus(country: Option<&str>) -> f64 {
 /// target success rate and country preference.
 pub fn exit_score(
     tcp_median_ms: Option<f64>,
-    target_avg_ms: Option<f64>,
+    target_median_ms: Option<f64>,
     success_rate: f64,
     country: Option<&str>,
 ) -> f64 {
     let tcp_part = tcp_median_ms
         .map(|m| 100.0 * (-m / 200.0).exp())
         .unwrap_or(0.0);
-    let target_part = target_avg_ms
+    let target_part = target_median_ms
         .map(|m| 100.0 * (-m / 350.0).exp())
         .unwrap_or(0.0);
     let base = 0.30 * tcp_part + 0.45 * target_part + 0.25 * (success_rate * 100.0);
@@ -130,6 +130,8 @@ pub struct EntryCand {
     pub ip: String,
     pub port: u16,
     pub colo: Option<String>,
+    /// Why colo is unknown (short label), shown instead of bare unknown.
+    pub colo_note: Option<String>,
     pub median_ms: f64,
     pub score: f64,
 }
@@ -143,7 +145,7 @@ pub struct ExitCand {
     pub country: Option<String>,
     pub exit_ip: Option<String>,
     pub tcp_median_ms: Option<f64>,
-    pub target_avg_ms: Option<f64>,
+    pub target_median_ms: Option<f64>,
     pub score: f64,
 }
 
@@ -153,6 +155,7 @@ pub struct Combination {
     pub entry_ip: String,
     pub entry_port: u16,
     pub colo: Option<String>,
+    pub colo_note: Option<String>,
     pub entry_median_ms: f64,
     pub exit_host: String,
     pub exit_country: Option<String>,
@@ -168,22 +171,31 @@ pub struct Combination {
 /// through the ProxyIP, so it already contains the user->ProxyIP leg
 /// (approximated by the exit TCP median). The combined route replaces
 /// that leg with user->entry, hence:
-///   est = entry_median + max(target_avg - exit_tcp, 15% of target_avg)
+///   est = entry_median + max(target_median - exit_tcp, 15% of target_median)
 /// This is an estimate for ranking, labelled as such in the UI; the
 /// acceptance metric remains the measured entry median.
 pub fn combine(entries: &[EntryCand], exits: &[ExitCand], top: usize) -> Vec<Combination> {
     let mut out = Vec::new();
     for e in entries.iter().take(10) {
         for x in exits.iter().take(10) {
-            let Some(target_avg) = x.target_avg_ms else {
+            let Some(target_median) = x.target_median_ms else {
                 continue;
             };
-            let exit_leg = (target_avg - x.tcp_median_ms.unwrap_or(0.0))
-                .max(target_avg * 0.15)
+            let exit_leg = (target_median - x.tcp_median_ms.unwrap_or(0.0))
+                .max(target_median * 0.15)
                 .max(5.0);
             let est = e.median_ms + exit_leg;
             let latency_part = 100.0 * (-est / 320.0).exp();
             let score = (0.35 * e.score + 0.35 * x.score + 0.30 * latency_part).clamp(0.0, 100.0);
+            // Honesty gate (v0.6.2): a >500ms estimate is not a normal
+            // Top-1 recommendation, whatever its rank.
+            let warning = if est > 500.0 {
+                format!(
+                    "⚠ 出口段异常慢（约 {exit_leg:.0}ms），预估总延迟 {est:.0}ms，不建议使用；先换出口国家/ProxyIP 或检查目标站可达性。"
+                )
+            } else {
+                String::new()
+            };
             let bottleneck = if e.median_ms > exit_leg * 1.5 {
                 format!(
                     "短板在入口段：入口中位数 {:.0}ms 占预估总延迟 {:.0}%，换更近入口收益最大",
@@ -206,13 +218,14 @@ pub fn combine(entries: &[EntryCand], exits: &[ExitCand], top: usize) -> Vec<Com
                 entry_ip: e.ip.clone(),
                 entry_port: e.port,
                 colo: e.colo.clone(),
+                colo_note: e.colo_note.clone(),
                 entry_median_ms: e.median_ms,
                 exit_host: x.host.clone(),
                 exit_country: x.country.clone(),
                 exit_ip: x.exit_ip.clone(),
                 est_total_ms: est,
                 score,
-                bottleneck,
+                bottleneck: format!("{warning}{bottleneck}"),
             });
         }
     }
@@ -289,6 +302,7 @@ mod tests {
                 ip: "192.0.2.1".into(),
                 port: 443,
                 colo: Some("NRT".into()),
+                colo_note: None,
                 median_ms: 40.0,
                 score: 90.0,
             },
@@ -296,6 +310,7 @@ mod tests {
                 ip: "192.0.2.2".into(),
                 port: 443,
                 colo: Some("SIN".into()),
+                colo_note: None,
                 median_ms: 120.0,
                 score: 60.0,
             },
@@ -307,7 +322,7 @@ mod tests {
                 country: Some("SG".into()),
                 exit_ip: None,
                 tcp_median_ms: Some(60.0),
-                target_avg_ms: Some(160.0),
+                target_median_ms: Some(160.0),
                 score: 85.0,
             },
             ExitCand {
@@ -316,7 +331,7 @@ mod tests {
                 country: Some("US".into()),
                 exit_ip: None,
                 tcp_median_ms: Some(180.0),
-                target_avg_ms: Some(420.0),
+                target_median_ms: Some(420.0),
                 score: 50.0,
             },
             ExitCand {
@@ -325,7 +340,7 @@ mod tests {
                 country: None,
                 exit_ip: None,
                 tcp_median_ms: None,
-                target_avg_ms: None,
+                target_median_ms: None,
                 score: 0.0,
             },
         ];
@@ -337,6 +352,35 @@ mod tests {
         assert!((combos[0].est_total_ms - 140.0).abs() < 0.01);
         assert!(combos[0].bottleneck.contains("出口段") || combos[0].bottleneck.contains("均衡"));
         assert!(combine(&[], &exits, 5).is_empty());
+    }
+
+    #[test]
+    fn combine_warns_when_estimate_over_500ms() {
+        // Field case: entry 50ms + SG exit leg 1286ms = 1336ms must be
+        // labelled abnormal, not packaged as a normal Top-1.
+        let entries = vec![EntryCand {
+            ip: "192.0.2.1".into(),
+            port: 443,
+            colo: None,
+            colo_note: Some("重置".into()),
+            median_ms: 50.0,
+            score: 70.0,
+        }];
+        let exits = vec![ExitCand {
+            host: "proxyip.sg.example".into(),
+            port: 443,
+            country: Some("SG".into()),
+            exit_ip: None,
+            tcp_median_ms: Some(50.0),
+            target_median_ms: Some(1336.0),
+            score: 20.0,
+        }];
+        let combos = combine(&entries, &exits, 5);
+        assert_eq!(combos.len(), 1);
+        assert!((combos[0].est_total_ms - 1336.0).abs() < 0.01);
+        assert!(combos[0].bottleneck.contains("出口段异常慢"));
+        assert!(combos[0].bottleneck.contains("不建议使用"));
+        assert_eq!(combos[0].colo_note.as_deref(), Some("重置"));
     }
 
     #[test]

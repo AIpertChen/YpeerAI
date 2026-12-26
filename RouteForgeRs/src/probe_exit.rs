@@ -97,14 +97,14 @@ impl ExitMeasurement {
             .or(self.country_hint.as_deref())
     }
 
-    /// Mean of successful target medians.
-    pub fn target_avg_ms(&self) -> Option<f64> {
+    /// Exit-leg latency: median of the per-target medians (each target
+    /// median is over 3 connection+TLS attempts, failures excluded).
+    /// Median-of-medians, not the mean: one slow target must not drag
+    /// the whole exit leg (v0.6.2; the old mean + HTTP-TTFB timing
+    /// reported 1286ms for an SG exit).
+    pub fn target_median_ms(&self) -> Option<f64> {
         let vals: Vec<f64> = self.targets.iter().filter_map(|t| t.median_ms).collect();
-        if vals.is_empty() {
-            None
-        } else {
-            Some(vals.iter().sum::<f64>() / vals.len() as f64)
-        }
+        engine::median(&vals)
     }
 
     pub fn success_rate(&self) -> f64 {
@@ -122,7 +122,7 @@ impl ExitMeasurement {
     pub fn recompute_score(&mut self) {
         self.score = Some(engine::exit_score(
             self.tcp_median_ms,
-            self.target_avg_ms(),
+            self.target_median_ms(),
             self.success_rate(),
             self.country(),
         ));
@@ -158,7 +158,7 @@ impl ExitScanParams {
 
 pub fn parse_targets(text: &str) -> Vec<String> {
     text.split([',', '\n', ';', ' '])
-        .map(|t| t.trim().to_ascii_lowercase())
+        .map(crate::probe::normalize_host)
         .filter(|t| !t.is_empty())
         .collect()
 }
@@ -342,8 +342,8 @@ pub async fn probe_exit_fine(mut m: ExitMeasurement, targets: &[String]) -> Exit
         let mut samples = Vec::new();
         let mut last_err = None;
         for _ in 0..TARGET_ATTEMPTS {
-            match https_probe_timing(ip, m.port, target, "/").await {
-                Ok((_status, total_ms)) => samples.push(total_ms),
+            match https_probe_timing(ip, m.port, target).await {
+                Ok(total_ms) => samples.push(total_ms),
                 Err(e) => last_err = Some(e),
             }
         }
@@ -394,6 +394,33 @@ junk line with spaces
             parse_targets("claude.ai, chatgpt.com\nwww.google.com"),
             vec!["claude.ai", "chatgpt.com", "www.google.com"]
         );
+    }
+
+    #[test]
+    fn target_median_is_median_of_medians() {
+        // Field case: targets 90/110/1286/2820ms. Old mean = 1076ms;
+        // median-of-medians = 698ms, and with TCP+TLS-only timing the
+        // per-target values themselves drop (no HTTP TTFB).
+        let mut m = ExitMeasurement::from_candidate(&ExitCandidate {
+            host: "proxyip.sg.example".into(),
+            port: 443,
+            label: "SG".into(),
+            country_hint: Some("SG".into()),
+        });
+        m.targets = [90.0, 110.0, 1286.0, 2820.0]
+            .iter()
+            .map(|v| TargetLatency {
+                host: "t.example".into(),
+                median_ms: Some(*v),
+                p95_ms: None,
+                ok_count: 3,
+                attempts: 3,
+                error: None,
+            })
+            .collect();
+        assert_eq!(m.target_median_ms(), Some(698.0));
+        m.targets[3].median_ms = None; // failed target excluded
+        assert_eq!(m.target_median_ms(), Some(110.0));
     }
 
     #[tokio::test]

@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.6.2 — Windows theme fix
+
+- Fix white menu bar / menu popups / text inputs / trend toggle on
+  light-mode Windows: egui keeps separate dark/light styles and follows
+  the OS theme, and the theme was only written to the then-current
+  slot. The app now locks the theme to Dark and installs the same
+  design-system visuals (panel/window/input fills, all five widget
+  states, selection, hyperlink, warn/error, shadows, text cursor)
+  into both slots, so the UI is identical regardless of OS setting
+- Regression test asserts both egui theme slots carry the dark design
+  system
+- Separator/border lines darkened (low-contrast tokens): menu and
+  panel dividers, card borders, table lines and trend grid no longer
+  glare against the deep blue-violet background
+- Exit-leg timing redefined: per-target median of 3 connection+TLS
+  handshakes through the ProxyIP (was TCP+TLS+HTTP time-to-first-byte,
+  which counted target server processing/redirects and reported
+  1286ms for an SG exit); failed/timed-out targets are marked and
+  excluded; exit leg is the median of per-target medians (was mean).
+  Definition labelled on the exit and combination pages
+- Unknown colo now carries its reason (timeout/reset/no-colo/...)
+  in the entry table, dashboard and combination cards; verification
+  host input is normalized (scheme/path/port stripped) and saved
+  before scanning, so one-click optimize uses the typed domain
+- Combination honesty: estimates over 500ms are flagged
+  "exit leg abnormally slow, not recommended" in amber instead of
+  being packaged as a normal Top-1
+
 ## 0.6.1 — layout, interaction & scoring polish
 
 - Commercial-style top menu bar （扫描/导出/监控/设置/帮助） sharing the
