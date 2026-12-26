@@ -13,7 +13,7 @@ not provide any proxy service.
 
 ## Status
 
-GUI-first development. Current stage **G5 + v0.6.2 polish** (entry + export + exit + combination + monitoring wired; feature-complete): native GUI
+GUI-first development. Current stage **G5 + v0.6.4 polish** (entry + export + exit + combination + monitoring wired; feature-complete): native GUI
 (egui/eframe, no WebView), five pages (Dashboard / Entry Scan / Exit Test /
 Combine / Config & Monitor), dark theme, SQLite-backed settings. Entry
 scanning is real; remaining data areas show clearly labelled sample data
@@ -49,6 +49,26 @@ cargo run -- --scan-entry 2000 --network "home"   # headless scan + verdict
 cargo test
 cargo fmt --check && cargo clippy --all-targets
 ```
+
+### Pre-delivery mock testbed (交付前跑模拟台)
+
+Before delivering any build, run the local mock testbed — simulated
+edge fault modes on 127.0.0.1 (healthy entry, websocket forcibly
+closed, WS HTTP error, trace without colo, trace HTTP 500, slow
+responses, TLS hang/timeout, TLS garbage/reset, TCP refused)
+exercised through the production fine-probe path, asserting
+verification, WS handshake, failure classification, scoring and
+export-group selection:
+
+```sh
+cargo test probe::testbed   # offline, short injected timeouts, no flake
+cargo test                  # full suite must be green before delivery
+```
+
+The testbed proves the code reacts correctly to each fault shape;
+it is **not** a real-link measurement and does not replace field
+acceptance on the user's own network (median <=130ms, p95 <300ms,
+exported node actually connecting).
 
 Windows cross-compile (from Linux):
 

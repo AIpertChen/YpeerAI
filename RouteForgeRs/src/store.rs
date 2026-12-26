@@ -11,7 +11,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, SyncSender};
 
-pub const SCHEMA_VERSION: i64 = 6;
+pub const SCHEMA_VERSION: i64 = 7;
 const COMMAND_CHANNEL_CAPACITY: usize = 128;
 
 /// Summary of the most recent run, for the status bar / dashboard.
@@ -42,6 +42,9 @@ pub struct EntryResultRow {
     pub error: Option<String>,
     /// TLS+HTTP probe against verification host succeeded.
     pub http_ok: bool,
+    /// WebSocket upgrade probe result (v0.6.4); None = not probed.
+    pub ws_ok: Option<bool>,
+    pub ws_error: Option<String>,
     /// (latency_ms, ok, error) per attempted TCP sample.
     pub samples: Vec<(Option<f64>, bool, Option<String>)>,
 }
@@ -675,6 +678,23 @@ impl Db {
                 )
                 .map_err(|e| e.to_string())?;
             }
+            tx.pragma_update(None, "user_version", 6)
+                .map_err(|e| e.to_string())?;
+            tx.commit().map_err(|e| e.to_string())?;
+        }
+        if version < 7 {
+            let tx = self.conn.transaction().map_err(|e| e.to_string())?;
+            // v0.6.4: websocket handshake probe result per entry.
+            let has_col: bool = tx
+                .prepare("SELECT ws_ok FROM entry_results LIMIT 0")
+                .is_ok();
+            if !has_col {
+                tx.execute_batch(
+                    "ALTER TABLE entry_results ADD COLUMN ws_ok INTEGER;
+                     ALTER TABLE entry_results ADD COLUMN ws_error TEXT;",
+                )
+                .map_err(|e| e.to_string())?;
+            }
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)
                 .map_err(|e| e.to_string())?;
             tx.commit().map_err(|e| e.to_string())?;
@@ -780,7 +800,7 @@ impl Db {
             .conn
             .prepare(
                 "SELECT ip, port, tcp_median_ms, tcp_p95_ms, tls_ms, download_mbps,
-                        colo, score, rank, error, http_ok
+                        colo, score, rank, error, http_ok, ws_ok, ws_error
                  FROM entry_results
                  WHERE run_id = (SELECT MAX(id) FROM runs WHERE kind = 'entry')
                  ORDER BY rank IS NULL, rank ASC, score DESC
@@ -801,6 +821,8 @@ impl Db {
                     rank: r.get(8)?,
                     error: r.get(9)?,
                     http_ok: r.get::<_, i64>(10)? != 0,
+                    ws_ok: r.get::<_, Option<i64>>(11)?.map(|v| v != 0),
+                    ws_error: r.get(12)?,
                     samples: Vec::new(),
                 })
             })
@@ -1116,8 +1138,8 @@ impl Db {
             let mut stmt = tx
                 .prepare(
                     "INSERT INTO entry_results
-                     (run_id, ip, port, tcp_median_ms, tcp_p95_ms, tls_ms, download_mbps, colo, score, rank, error, http_ok)
-                     VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                     (run_id, ip, port, tcp_median_ms, tcp_p95_ms, tls_ms, download_mbps, colo, score, rank, error, http_ok, ws_ok, ws_error)
+                     VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
                 )
                 .map_err(|e| e.to_string())?;
             for row in rows {
@@ -1133,7 +1155,9 @@ impl Db {
                     row.score,
                     row.rank,
                     row.error,
-                    i64::from(row.http_ok)
+                    i64::from(row.http_ok),
+                    row.ws_ok.map(i64::from),
+                    row.ws_error
                 ])
                 .map_err(|e| e.to_string())?;
                 let result_id = tx.last_insert_rowid();
@@ -1208,6 +1232,8 @@ mod tests {
                 rank: Some(1),
                 error: None,
                 http_ok: true,
+                ws_ok: Some(true),
+                ws_error: None,
                 samples: vec![(Some(40.0), true, None), (Some(44.0), true, None)],
             },
             EntryResultRow {
@@ -1222,6 +1248,8 @@ mod tests {
                 rank: Some(2),
                 error: Some("tls:timeout".into()),
                 http_ok: false,
+                ws_ok: None,
+                ws_error: None,
                 samples: vec![(Some(60.0), true, None)],
             },
         ];

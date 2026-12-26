@@ -80,6 +80,7 @@ pub fn entry_score(
     download_mbps: Option<f64>,
     verified: bool,
     fine_done: bool,
+    ws_ok: Option<bool>,
 ) -> f64 {
     let latency_part = 100.0 * (-tcp_median_ms / 180.0).exp();
     let p95_part = tcp_p95_ms
@@ -100,6 +101,14 @@ pub fn entry_score(
         score += 8.0;
     } else {
         score -= 12.0;
+    }
+    // WebSocket handshake (v0.6.4): proven WS is the strongest
+    // usability signal; known-broken WS demotes even a verified
+    // entry, because the node traffic itself would be closed.
+    match ws_ok {
+        Some(true) => score += 8.0,
+        Some(false) => score -= 12.0,
+        None => {}
     }
     if verified {
         score += 15.0;
@@ -418,6 +427,7 @@ mod tests {
             Some(45.0),
             true,
             true,
+            None,
         );
         let slow = entry_score(
             193.0,
@@ -427,6 +437,7 @@ mod tests {
             Some(8.0),
             true,
             true,
+            None,
         );
         assert!(fast > slow, "fast={fast} slow={slow}");
         assert!((0.0..=100.0).contains(&fast));
@@ -438,8 +449,16 @@ mod tests {
         // User field report: median 57ms but p95 1067ms, TLS/trace failed
         // ranked #1 under the old model. It must now lose badly to a
         // verified entry even with slow TLS/download.
-        let lucky_unverified =
-            entry_score(57.0, Some(1067.0), Some(580.0), None, None, false, true);
+        let lucky_unverified = entry_score(
+            57.0,
+            Some(1067.0),
+            Some(580.0),
+            None,
+            None,
+            false,
+            true,
+            None,
+        );
         let verified_slow = entry_score(
             80.0,
             Some(210.0),
@@ -448,6 +467,7 @@ mod tests {
             Some(1.8),
             true,
             true,
+            None,
         );
         assert!(
             verified_slow > lucky_unverified + 20.0,
@@ -462,8 +482,9 @@ mod tests {
             Some(20.0),
             true,
             true,
+            None,
         );
-        let u = entry_score(60.0, Some(90.0), Some(8.0), None, None, false, true);
+        let u = entry_score(60.0, Some(90.0), Some(8.0), None, None, false, true, None);
         assert!(v > u + 25.0);
     }
 
@@ -488,6 +509,7 @@ mod tests {
             None,
             true,
             true,
+            None,
         );
         let fail = entry_score(
             120.0,
@@ -497,6 +519,7 @@ mod tests {
             None,
             true,
             true,
+            None,
         );
         assert!(pass > fail + 15.0, "pass {pass} vs fail {fail}");
     }

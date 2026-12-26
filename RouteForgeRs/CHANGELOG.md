@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.6.4 — local mock testbed + websocket handshake probe
+
+- WebSocket upgrade probe (v0.6.4): after TLS+HTTP verification
+  passes, the fine probe performs the RFC 6455 upgrade handshake
+  (path `/`, edgetunnel default) against the verification host and
+  requires HTTP 101. Trace/root can pass while websocket is
+  forcibly closed (field report 2026-12-26); `ws_ok`/`ws_error`
+  are persisted (schema v7), shown in entry details, scored
+  (+8 proven / -12 known-broken), and gate the primary export
+  group whenever at least one entry in the scan proved WS works
+- Local mock testbed (`src/probe/testbed.rs`, 10 tests): simulated
+  edge faults on 127.0.0.1 — healthy, WS forcibly closed, WS HTTP
+  403, trace without colo, trace HTTP 500, slow, TLS hang
+  (timeout + retry), TLS garbage, TCP refused — run through the
+  production fine-probe path with injected connector/short
+  timeouts; asserts verification, failure classification, scoring
+  order, dual-gate and export-primary selection. Offline and
+  non-flaky; a mock is not a real-link measurement
+- Fine probe refactored for injection (`probe_fine_with`:
+  connector, timeout, download toggle) with identical production
+  behaviour
+
 ## 0.6.3 — dual acceptance gates
 
 - Acceptance upgraded (user decision 2026-12-26): RTT median <=130ms

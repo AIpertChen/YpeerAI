@@ -61,6 +61,14 @@ pub struct EntryMeasurement {
     /// for the user's domain SNI (field-verified 2026-12-26).
     #[serde(default)]
     pub http_ok: bool,
+    /// WebSocket upgrade probe against the verification host (v0.6.4):
+    /// Some(true) = HTTP 101 received, Some(false) = upgrade failed
+    /// (reset/timeout/non-101), None = not probed. Field lesson:
+    /// trace/root can pass while websocket is forcibly closed.
+    #[serde(default)]
+    pub ws_ok: Option<bool>,
+    #[serde(default)]
+    pub ws_error: Option<String>,
     pub download_mbps: Option<f64>,
     pub colo: Option<String>,
     pub score: Option<f64>,
@@ -83,6 +91,8 @@ impl EntryMeasurement {
             jitter_ms: None,
             tls_ms: None,
             http_ok: false,
+            ws_ok: None,
+            ws_error: None,
             download_mbps: None,
             colo: None,
             score: None,
@@ -100,6 +110,16 @@ impl EntryMeasurement {
     }
 
     /// Dual acceptance gates (v0.6.3): median <=130ms and p95 <300ms.
+    /// Primary export group membership (v0.6.4): verified AND dual
+    /// gates pass AND websocket not known-broken. When at least one
+    /// entry in the scan proved WS works on this host
+    /// (`any_ws_ok`), WS-failed/unknown entries are demoted out of
+    /// the primary group; when no entry proved WS (host may not be
+    /// a websocket endpoint at all), WS state does not block export.
+    pub fn export_primary(&self, any_ws_ok: bool) -> bool {
+        self.verified() && self.acceptance_pass() && (!any_ws_ok || self.ws_ok == Some(true))
+    }
+
     pub fn acceptance_pass(&self) -> bool {
         self.tcp_median_ms
             .is_some_and(|ms| engine::acceptance_pass(ms, self.tcp_p95_ms))
@@ -116,6 +136,7 @@ impl EntryMeasurement {
                 self.download_mbps,
                 verified,
                 self.fine_done,
+                self.ws_ok,
             )
         });
     }
@@ -405,7 +426,16 @@ pub async fn https_get_via_ip(
     path: &str,
     max_body: usize,
 ) -> Result<(u16, Vec<u8>, f64), String> {
-    https_get_via_ip_with(&tls_connector(), ip, port, host, path, max_body).await
+    https_get_via_ip_with(
+        &tls_connector(),
+        ip,
+        port,
+        host,
+        path,
+        max_body,
+        TLS_TIMEOUT,
+    )
+    .await
 }
 
 async fn https_get_via_ip_with(
@@ -415,16 +445,17 @@ async fn https_get_via_ip_with(
     host: &str,
     path: &str,
     max_body: usize,
+    timeout: Duration,
 ) -> Result<(u16, Vec<u8>, f64), String> {
     let addr = SocketAddr::new(ip, port);
-    let tcp = tokio::time::timeout(TLS_TIMEOUT, TcpStream::connect(addr))
+    let tcp = tokio::time::timeout(timeout, TcpStream::connect(addr))
         .await
         .map_err(|_| "tcp:timeout".to_string())?
         .map_err(|e| classify_io_error("tcp", &e))?;
     let server_name =
         ServerName::try_from(host.to_string()).map_err(|_| "tls:bad-host".to_string())?;
     let started = Instant::now();
-    let mut tls = tokio::time::timeout(TLS_TIMEOUT, connector.connect(server_name, tcp))
+    let mut tls = tokio::time::timeout(timeout, connector.connect(server_name, tcp))
         .await
         .map_err(|_| "tls:timeout".to_string())?
         .map_err(|e| classify_io_error("tls", &e))?;
@@ -438,7 +469,7 @@ async fn https_get_via_ip_with(
     let mut raw = Vec::with_capacity(8192);
     let mut buf = [0u8; 8192];
     loop {
-        match tokio::time::timeout(TLS_TIMEOUT, tls.read(&mut buf)).await {
+        match tokio::time::timeout(timeout, tls.read(&mut buf)).await {
             Ok(Ok(0)) => break,
             Ok(Ok(n)) => {
                 raw.extend_from_slice(&buf[..n]);
@@ -463,6 +494,77 @@ async fn https_get_via_ip_with(
     let (status, body) =
         parse_http_response(&raw).ok_or_else(|| "http:bad-response".to_string())?;
     Ok((status, body, tls_ms))
+}
+
+/// WebSocket upgrade probe (v0.6.4): TLS to the entry IP with
+/// SNI/Host = verification host, send an RFC 6455 upgrade request
+/// for path "/" and require HTTP 101. This is the exact handshake
+/// V2rayN performs; entries can pass trace/root yet have websocket
+/// forcibly closed (user field report 2026-12-26), so this probe is
+/// what separates "looks alive" from "carries the node traffic".
+/// Limitation: assumes the WS path is "/" (edgetunnel default and
+/// the user's node config); a custom path deployment may report
+/// ws:http-404 here while still working in the client.
+async fn ws_probe_with(
+    connector: &TlsConnector,
+    ip: IpAddr,
+    port: u16,
+    host: &str,
+    timeout: Duration,
+) -> Result<f64, String> {
+    let addr = SocketAddr::new(ip, port);
+    let tcp = tokio::time::timeout(timeout, TcpStream::connect(addr))
+        .await
+        .map_err(|_| "ws-tcp:timeout".to_string())?
+        .map_err(|e| classify_io_error("ws-tcp", &e))?;
+    let server_name =
+        ServerName::try_from(host.to_string()).map_err(|_| "ws:bad-host".to_string())?;
+    let started = Instant::now();
+    let mut tls = tokio::time::timeout(timeout, connector.connect(server_name, tcp))
+        .await
+        .map_err(|_| "ws-tls:timeout".to_string())?
+        .map_err(|e| classify_io_error("ws-tls", &e))?;
+    // Fixed sample nonce (RFC 6455 example); no data is exchanged
+    // beyond the handshake, the connection is dropped right after.
+    let req = format!(
+        "GET / HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nUser-Agent: RouteForgeRs\r\n\r\n"
+    );
+    tls.write_all(req.as_bytes())
+        .await
+        .map_err(|e| classify_io_error("ws-write", &e))?;
+    let mut raw = Vec::with_capacity(2048);
+    let mut buf = [0u8; 2048];
+    loop {
+        match tokio::time::timeout(timeout, tls.read(&mut buf)).await {
+            Ok(Ok(0)) => {
+                return Err(if raw.is_empty() {
+                    "ws:closed".to_string()
+                } else {
+                    "ws:bad-response".to_string()
+                })
+            }
+            Ok(Ok(n)) => {
+                raw.extend_from_slice(&buf[..n]);
+                if find_subslice(&raw, b"\r\n\r\n").is_some() || raw.len() > 16384 {
+                    break;
+                }
+            }
+            Ok(Err(e)) => {
+                if raw.is_empty() {
+                    return Err(classify_io_error("ws", &e));
+                }
+                break;
+            }
+            Err(_) => return Err("ws:timeout".to_string()),
+        }
+    }
+    let head = String::from_utf8_lossy(&raw).into_owned();
+    let status: Option<u16> = head.split_whitespace().nth(1).and_then(|s| s.parse().ok());
+    match status {
+        Some(101) => Ok(started.elapsed().as_secs_f64() * 1000.0),
+        Some(code) => Err(format!("ws:http-{code}")),
+        None => Err("ws:bad-response".to_string()),
+    }
 }
 
 /// Normalize a user-typed host: strips scheme, path, port and trailing
@@ -577,6 +679,8 @@ pub async fn probe_tcp(candidate: EntryCandidate) -> EntryMeasurement {
         sample_errors: errors,
         tls_ms: None,
         http_ok: false,
+        ws_ok: None,
+        ws_error: None,
         download_mbps: None,
         colo: None,
         score: None,
@@ -590,17 +694,48 @@ pub async fn probe_tcp(candidate: EntryCandidate) -> EntryMeasurement {
 /// Fine probe: TLS handshake timing + trace colo on the test host, then a
 /// bounded download-speed test on the speed host. Partial failures keep
 /// whatever succeeded; the first error is recorded.
-pub async fn probe_fine(mut m: EntryMeasurement, test_host: &str) -> EntryMeasurement {
+pub async fn probe_fine(m: EntryMeasurement, test_host: &str) -> EntryMeasurement {
+    probe_fine_with(&tls_connector(), m, test_host, TLS_TIMEOUT, true).await
+}
+
+/// Fine probe with injectable connector/timeout so the local mock
+/// testbed (src/probe/testbed.rs) can run the exact production path
+/// against simulated edge faults without external network.
+async fn probe_fine_with(
+    connector: &TlsConnector,
+    mut m: EntryMeasurement,
+    test_host: &str,
+    timeout: Duration,
+    do_download: bool,
+) -> EntryMeasurement {
     m.fine_done = true;
     let Ok(ip) = m.ip.parse::<IpAddr>() else {
         return m;
     };
     // One retry on timeout/reset: SNI interference is often transient,
     // and a single failure should not mark a good entry unverified.
-    let mut trace_result = https_get_via_ip(ip, m.port, test_host, "/cdn-cgi/trace", 65536).await;
+    let mut trace_result = https_get_via_ip_with(
+        connector,
+        ip,
+        m.port,
+        test_host,
+        "/cdn-cgi/trace",
+        65536,
+        timeout,
+    )
+    .await;
     if let Err(e) = &trace_result {
         if e.contains("timeout") || e.contains("reset") {
-            trace_result = https_get_via_ip(ip, m.port, test_host, "/cdn-cgi/trace", 65536).await;
+            trace_result = https_get_via_ip_with(
+                connector,
+                ip,
+                m.port,
+                test_host,
+                "/cdn-cgi/trace",
+                65536,
+                timeout,
+            )
+            .await;
         }
     }
     match trace_result {
@@ -623,7 +758,8 @@ pub async fn probe_fine(mut m: EntryMeasurement, test_host: &str) -> EntryMeasur
         Err(e) => {
             // Fallback: GET / on the verification host. Some setups
             // block /cdn-cgi/trace but serve the root path.
-            match https_get_via_ip(ip, m.port, test_host, "/", 16384).await {
+            match https_get_via_ip_with(connector, ip, m.port, test_host, "/", 16384, timeout).await
+            {
                 Ok((_, _, tls_ms)) => {
                     m.tls_ms = Some(tls_ms);
                     m.http_ok = true;
@@ -636,11 +772,26 @@ pub async fn probe_fine(mut m: EntryMeasurement, test_host: &str) -> EntryMeasur
             }
         }
     }
-    match download_speed(ip, m.port).await {
-        Ok(mbps) => m.download_mbps = Some(mbps),
-        Err(e) => {
-            if m.error.is_none() {
-                m.error = Some(e);
+    // WebSocket handshake: only meaningful once TLS+HTTP passed.
+    if m.http_ok {
+        match ws_probe_with(connector, ip, m.port, test_host, timeout).await {
+            Ok(_) => {
+                m.ws_ok = Some(true);
+                m.ws_error = None;
+            }
+            Err(e) => {
+                m.ws_ok = Some(false);
+                m.ws_error = Some(e);
+            }
+        }
+    }
+    if do_download {
+        match download_speed(ip, m.port).await {
+            Ok(mbps) => m.download_mbps = Some(mbps),
+            Err(e) => {
+                if m.error.is_none() {
+                    m.error = Some(e);
+                }
             }
         }
     }
@@ -721,6 +872,9 @@ async fn download_speed_with(
     }
     Ok(body_bytes as f64 * 8.0 / secs / 1_000_000.0)
 }
+
+#[cfg(test)]
+mod testbed;
 
 #[cfg(test)]
 mod tests {
@@ -866,6 +1020,7 @@ mod tests {
             "www.cloudflare.com",
             "/cdn-cgi/trace",
             65536,
+            TLS_TIMEOUT,
         )
         .await
         .unwrap();

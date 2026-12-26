@@ -428,6 +428,8 @@ impl RouteForgeApp {
                         jitter_ms: None,
                         tls_ms: r.tls_ms,
                         http_ok: r.http_ok,
+                        ws_ok: r.ws_ok,
+                        ws_error: r.ws_error,
                         download_mbps: r.download_mbps,
                         colo: r.colo,
                         score: r.score,
@@ -1095,11 +1097,12 @@ impl RouteForgeApp {
         if self.showing_sample {
             return Vec::new();
         }
+        let any_ws_ok = self.entry_rows.iter().any(|m| m.ws_ok == Some(true));
         let mut rows: Vec<&EntryMeasurement> = self
             .entry_rows
             .iter()
             .filter(|m| m.tcp_median_ms.is_some())
-            .filter(|m| (m.verified() && m.acceptance_pass()) == primary)
+            .filter(|m| m.export_primary(any_ws_ok) == primary)
             .filter(|m| {
                 m.tcp_median_ms
                     .is_some_and(|ms| ms <= self.settings.export_max_ms.max(1) as f64)
@@ -1135,7 +1138,10 @@ impl RouteForgeApp {
         }
         self.entry_rows
             .iter()
-            .filter(|m| m.tcp_median_ms.is_some() && !(m.verified() && m.acceptance_pass()))
+            .filter(|m| {
+                let any_ws_ok = self.entry_rows.iter().any(|x| x.ws_ok == Some(true));
+                m.tcp_median_ms.is_some() && !m.export_primary(any_ws_ok)
+            })
             .count()
     }
 
@@ -1808,10 +1814,16 @@ impl RouteForgeApp {
                             ("落地 colo", m.colo.clone().unwrap_or_else(|| "UNK".into())),
                             (
                                 "已验证",
-                                if m.verified() {
-                                    "是（TLS+HTTP 探活通过）".into()
-                                } else {
-                                    "否（可能连不上）".into()
+                                match (m.verified(), m.ws_ok) {
+                                    (true, Some(true)) => {
+                                        "是（TLS+HTTP+WebSocket 探活通过）".into()
+                                    }
+                                    (true, Some(false)) => format!(
+                                        "部分（HTTP 通，WebSocket 失败：{}）",
+                                        m.ws_error.as_deref().unwrap_or("未知")
+                                    ),
+                                    (true, None) => "是（TLS+HTTP 探活通过）".into(),
+                                    (false, _) => "否（可能连不上）".into(),
                                 },
                             ),
                             ("TCP 中位数", fmt_ms(m.tcp_median_ms)),
@@ -2094,8 +2106,8 @@ impl RouteForgeApp {
                     ui.set_max_width(460.0);
                     for line in [
                         "· 验收双门槛：真连接延迟中位数 ≤130ms 且 p95 <300ms，两条同时满足才算达标；丢包/抖动/吞吐记录看稳定性。",
-                        "· 已验证 = 对验证域名 TLS+HTTP 探活通过（trace 或根路径拿到 HTTP 响应）。TCP/下载通不代表可用，逐 IP 不同。",
-                        "· 导出默认只含已验证且双达标的入口；未验证/未达标单独分组、默认不勾选。",
+                        "· 已验证 = 对验证域名 TLS+HTTP 探活通过，并加测 WebSocket 握手（101 才算通，路径 /）。TCP/下载/trace 通都不代表 WS 可用，逐 IP 不同。",
+                        "· 导出默认只含已验证且双达标的入口；本轮若有入口 WS 探活通过，WS 失败/未测的入口降入未验证组单独分组、默认不勾选。",
                         "· 组合预估总延迟为模型估算，最终以本地实测中位数与 p95 为准。",
                     ] {
                         ui.label(RichText::new(line).size(14.0).color(TEXT));
